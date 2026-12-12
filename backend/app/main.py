@@ -3,10 +3,11 @@ from contextlib import asynccontextmanager
 from typing import Any
 from fastapi import FastAPI
 
-from .agent_workspace import auto_run_worker, router as workspace_router
 from .config import COPILOT_AGENT_KEY, LLM_API_KEY
 from .db import get_conn, get_full_state, get_jev_enabled, init_db, seed_demo_data
 from .guard_engine import evaluate_action_gate, evaluate_input_gate, jev_configured
+from .workspace import auto_run_worker
+from .workspace import router as workspace_router
 
 
 @asynccontextmanager

@@ -5,7 +5,7 @@ from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import HTTPException
+from fastapi import APIRouter, HTTPException
 from psycopg.types.json import Jsonb
 
 from ..business_tools import (
@@ -26,7 +26,6 @@ from ..inbox import screen_email, screen_pending_emails
 from ..jev_state import describe_email_facts, email_facts
 from ..policies import mask_pii
 from .constants import AGENT_PERMISSIONS, READ_ONLY_TOOLS
-from .deps import agent_router
 from .executor import audit_execution, execute_workspace_tool, record_tool_step, run_executor
 from .records import (
     agent_view,
@@ -40,7 +39,10 @@ from .records import (
 from .schemas import Proposal
 
 
-@agent_router.get("/requests/{request_id}", operation_id="GetJevRequest")
+router = APIRouter()
+
+
+@router.get("/requests/{request_id}", operation_id="GetJevRequest")
 def agent_request(request_id: UUID):
     with get_conn() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -68,7 +70,7 @@ def can_propose(request: dict[str, Any], proposals: list[dict[str, Any]], payloa
     return True
 
 
-@agent_router.post("/requests/{request_id}/proposals", operation_id="ProposeJevAction")
+@router.post("/requests/{request_id}/proposals", operation_id="ProposeJevAction")
 async def propose_action(request_id: UUID, payload: Proposal):
     return await submit_proposal(request_id, payload)
 
