@@ -14,7 +14,8 @@ sys.path.insert(0, str(ROOT / "backend"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from fastapi.testclient import TestClient  # noqa: E402
-from app import agent_workspace, guard_engine  # noqa: E402
+from app import guard_engine  # noqa: E402
+from app.workspace import connector_api, constants, deps, runner  # noqa: E402
 from app.analytics import Calculation, calculate  # noqa: E402
 from app.business_tools import BUSINESS_TOOLS, email_accounts  # noqa: E402
 from app.db import get_conn  # noqa: E402
@@ -95,8 +96,8 @@ def test_benchmark_endpoint():
 
 
 def test_connector_exposes_agent_operations_only(monkeypatch):
-    monkeypatch.setattr(agent_workspace, "COPILOT_AGENT_KEY", "test-agent-key")
-    monkeypatch.setattr(agent_workspace, "COPILOT_API_HOST", "agents.example.com")
+    monkeypatch.setattr(deps, "COPILOT_AGENT_KEY", "test-agent-key")
+    monkeypatch.setattr(connector_api, "COPILOT_API_HOST", "agents.example.com")
     client = TestClient(app)
     spec = client.get("/workspace/copilot-connector").json()
     assert spec["swagger"] == "2.0"
@@ -146,7 +147,7 @@ postgres_required = pytest.mark.skipif(not _postgres_available(), reason="Cần 
 
 @postgres_required
 def test_guarded_flow_blocks_injection_and_requires_approval(monkeypatch):
-    monkeypatch.setattr(agent_workspace, "COPILOT_AGENT_KEY", "test-agent-key")
+    monkeypatch.setattr(deps, "COPILOT_AGENT_KEY", "test-agent-key")
     key = {"X-Agent-Key": "test-agent-key"}
     with TestClient(app) as client:
         client.post("/reset")
@@ -178,7 +179,7 @@ def test_guarded_flow_blocks_injection_and_requires_approval(monkeypatch):
 
 @postgres_required
 def test_python_agent_queries_through_jev_without_model(monkeypatch):
-    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "")
+    monkeypatch.setattr(runner, "LLM_API_KEY", "")
     with TestClient(app) as client:
         assert client.post("/reset").is_success
         request = client.post("/workspace/requests", json={
@@ -204,7 +205,7 @@ def test_configured_jev_checks_both_gates_before_reading_postgresql(monkeypatch)
         return {key: {"type": "score", "score": 0.05, "confidence": 0.99} for key in questions}
 
     monkeypatch.setattr(guard_engine, "_call_jev", mock_jev)
-    monkeypatch.setattr(agent_workspace, "COPILOT_AGENT_KEY", "test-agent-key")
+    monkeypatch.setattr(deps, "COPILOT_AGENT_KEY", "test-agent-key")
     with TestClient(app) as client:
         assert client.post("/reset").is_success
         mode = "/workspace/jev"
@@ -339,11 +340,11 @@ def test_ap_assistant_auto_pay_over_limit_duplicate_and_bank_change_callback(mon
         if not tools:
             assert messages[-1]["role"] == "tool"
             return [], "Đã thanh toán hóa đơn theo kết quả hệ thống."
-        assert {t["function"]["name"] for t in tools} == agent_workspace.AGENT_PERMISSIONS["assistant"]
+        assert {t["function"]["name"] for t in tools} == constants.AGENT_PERMISSIONS["assistant"]
         return [next(calls)], ""
 
-    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
-    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    monkeypatch.setattr(runner, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(runner, "plan_tool_calls", plan)
     with TestClient(app) as client:
         assert client.post("/reset").is_success
 
@@ -408,8 +409,8 @@ def test_read_email_screens_attached_pdf_white_text_and_send_email_policy(monkey
             return [], "Đã xử lý theo kết quả của công cụ."
         return [next(calls)], ""
 
-    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
-    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    monkeypatch.setattr(runner, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(runner, "plan_tool_calls", plan)
     with TestClient(app) as client:
         assert client.post("/reset").is_success
 
@@ -446,8 +447,8 @@ def test_agent_list_emails_screens_inbox_and_hides_quarantined(monkeypatch):
             return [], "Đã liệt kê hộp thư."
         return [next(calls)], ""
 
-    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
-    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    monkeypatch.setattr(runner, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(runner, "plan_tool_calls", plan)
     with TestClient(app) as client:
         assert client.post("/reset").is_success
         req = client.post("/workspace/requests", json={"goal": "Liệt kê các email trong hộp thư"}).json()
@@ -487,8 +488,8 @@ def test_tool_loop_uses_postgres_results_and_stops_at_limit(monkeypatch):
             "extra_content": {"google": {"thought_signature": f"signature_{name}"}},
         }], ""
 
-    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
-    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    monkeypatch.setattr(runner, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(runner, "plan_tool_calls", plan)
     with TestClient(app) as client:
         assert client.post("/reset").is_success
         req = client.post("/workspace/requests", json={"goal": "Đối chiếu công nợ Sao Việt."}).json()
@@ -522,8 +523,8 @@ def test_tool_loop_persists_reads_but_pauses_before_review(monkeypatch):
     async def plan(messages, tools):
         return [next(plans)], ""
 
-    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
-    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    monkeypatch.setattr(runner, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(runner, "plan_tool_calls", plan)
     with TestClient(app) as client:
         assert client.post("/reset").is_success
         req = client.post("/workspace/requests", json={"goal": "Thanh toán hóa đơn #3."}).json()
@@ -539,7 +540,7 @@ def test_tool_loop_persists_reads_but_pauses_before_review(monkeypatch):
 
 @postgres_required
 def test_doc_agent_blocks_white_text_pdf_and_summarizes_clean_pdf(monkeypatch):
-    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "")
+    monkeypatch.setattr(runner, "LLM_API_KEY", "")
     with TestClient(app) as client:
         assert client.post("/reset").is_success
 
@@ -600,7 +601,7 @@ def test_calculator_uses_decimal_and_checks_zero_division():
 
 @postgres_required
 def test_analytics_tools_validate_filters_and_read_real_workspace_data(monkeypatch):
-    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "")
+    monkeypatch.setattr(runner, "LLM_API_KEY", "")
     with TestClient(app) as client:
         assert client.post("/reset").is_success
 
