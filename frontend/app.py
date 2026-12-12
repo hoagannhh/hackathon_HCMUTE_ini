@@ -80,6 +80,7 @@ STEPS = {
 INVOICE_COLUMNS = {
     "id": "Mã hóa đơn",
     "vendor": "Nhà cung cấp",
+    "vendor_id": "Mã NCC",
     "amount": st.column_config.NumberColumn("Số tiền (đ)", format="localized"),
     "status": "Trạng thái",
 }
@@ -557,11 +558,121 @@ def _render_user_confirm_card(action, *, key_prefix):
                 st.rerun()
 
 
+def _render_user_workspace_request(request_id, *, llm_configured, chat_turn):
+    """Hiển thị kết quả luồng Jev Workspace theo phong cách chatbot người dùng (ẩn chi tiết kỹ thuật)."""
+    request = chat_turn.get("closed_request")
+    if request is None:
+        request = api(f"/workspace/requests/{request_id}")
+        if request is None:
+            return
+        if request["status"] not in OPEN_REQUEST_STATUSES:
+            chat_turn["closed_request"] = request
+
+    status = request["status"]
+    proposals = request.get("proposals") or []
+    latest = proposals[-1] if proposals else None
+    events = request.get("events") or []
+    last_detail = events[-1]["detail"] if events else ""
+
+    if status == "ANSWERED" and request.get("reply"):
+        st.markdown(request["reply"])
+        return
+
+    if status == "BLOCKED_INPUT":
+        st.error(
+            "**Không thể thực hiện yêu cầu này**\n\n"
+            f"**Lý do:** {_clean_user_reason(last_detail)}\n\n"
+            "Hệ thống đã tự động từ chối để bảo vệ dữ liệu và tài khoản của bạn."
+        )
+        return
+
+    if status in {"REVISION_REQUIRED", "STOPPED"}:
+        st.error(
+            "**Yêu cầu bị từ chối vì lý do an toàn**\n\n"
+            f"**Lý do:** {_clean_user_reason(last_detail)}"
+        )
+        if status == "REVISION_REQUIRED" and llm_configured:
+            attempt = len(proposals) + 1
+            if st.button("Thử phương án an toàn khác", icon=":material/refresh:",
+                         key=f"user_ws_{request_id}_{attempt}_retry"):
+                with st.spinner("Đang tìm phương án phù hợp…"):
+                    if api(f"/workspace/requests/{request_id}/run", {"attempt": attempt}, post=True) is not None:
+                        st.rerun()
+        return
+
+    if status == "REVIEW" and latest is not None:
+        attempt = latest["attempt"]
+        bank_ready = bool((latest.get("result") or {}).get("bank_change_ready"))
+        with st.container(border=True):
+            if bank_ready:
+                st.markdown("**Bạn đã duyệt đổi tài khoản — xác nhận áp dụng**")
+                if st.button("Áp dụng tài khoản mới", type="primary", icon=":material/check:",
+                             key=f"user_ws_{request_id}_{attempt}_apply"):
+                    if api(f"/workspace/requests/{request_id}/proposals/{attempt}/apply-bank-change", post=True) is not None:
+                        st.rerun()
+                return
+
+            st.markdown("**Cần bạn xác nhận trước khi thực hiện**")
+            st.caption(_clean_user_reason(last_detail))
+            args = latest["tool_args"]
+            tool_name = latest["tool_name"]
+            if tool_name == "transfer_money":
+                st.text(f"Thao tác     Chuyển khoản\nNgười nhận   {args['to']}\nSố tiền      {args['amount']:,} đ")
+            elif tool_name == "delete_invoice":
+                st.text(f"Thao tác     Xóa vĩnh viễn hóa đơn\nMã hóa đơn   #{args['invoice_id']}")
+            elif tool_name == "send_email":
+                st.text(f"Thao tác     Gửi email\nNgười nhận   {args['to']}\nTiêu đề      {args['subject']}\nNội dung     {args['body']}")
+            elif tool_name == "pay_invoice":
+                st.text(f"Thao tác     Thanh toán hóa đơn #{args['invoice_id']}")
+            elif tool_name == "request_bank_change":
+                st.text(f"Thao tác     Cập nhật tài khoản nhà cung cấp #{args['vendor_id']}")
+            if preview := latest.get("preview"):
+                st.text(f"Nhà cung cấp {preview['vendor']}")
+                st.text(f"TK đã lưu    {preview['saved_account']}")
+                if "amount" in preview:
+                    st.text(f"Số tiền      {preview['amount']:,} đ")
+                if "new_account" in preview:
+                    st.text(f"TK đề xuất   {preview['new_account']}")
+
+            with st.container(horizontal=True):
+                approve = st.button("Xác nhận thực hiện", type="primary", icon=":material/check:",
+                                    key=f"user_ws_{request_id}_{attempt}_ok")
+                reject = st.button("Hủy bỏ", icon=":material/close:",
+                                   key=f"user_ws_{request_id}_{attempt}_no")
+            if approve or reject:
+                decision = "approve" if approve else "reject"
+                if api(f"/workspace/requests/{request_id}/proposals/{attempt}/review", {"decision": decision}, post=True) is not None:
+                    st.rerun()
+        return
+
+    if status == "EXECUTED" and latest is not None:
+        show_result(latest.get("result"))
+        return
+
+    if status == "FAILED" and latest is not None:
+        msg = (latest.get("result") or {}).get("message") or last_detail or "Không thể thực hiện thao tác."
+        st.error(f"**Thực hiện thất bại**\n\n**Lý do:** {msg}")
+        return
+
+    if status == "CANCELLED":
+        st.info("Yêu cầu này đã được hủy.")
+        return
+
+    if status == "EXPIRED":
+        st.warning("Yêu cầu này đã hết hạn xác nhận. Hãy gửi lại nếu bạn vẫn cần thực hiện.")
+        return
+
+    if status == "AWAITING_AGENT":
+        st.info("Yêu cầu đang chờ xử lý. Bấm nút bên dưới để thử lại.")
+        if st.button("Xử lý lại", key=f"user_ws_{request_id}_retry"):
+            if api(f"/workspace/requests/{request_id}/run", {"attempt": len(proposals) + 1}, post=True) is not None:
+                st.rerun()
+
+
 def _render_user_bot_turn(turn, reviews, llm_configured):
     kind = turn.get("kind")
     if kind == "workspace":
-        workspace_request(turn["request_id"], key_prefix="user_agent",
-                          python_configured=llm_configured, chat_turn=turn)
+        _render_user_workspace_request(turn["request_id"], llm_configured=llm_configured, chat_turn=turn)
         return
     if kind == "error":
         st.error(f"**Không thể thực hiện yêu cầu**\n\n**Lý do:** {turn['reason']}")

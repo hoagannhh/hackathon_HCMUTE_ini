@@ -271,7 +271,13 @@ async def evaluate_action_gate(
     goal_lower = original_user_goal.lower()
     explicitly_asked = (
         (tool_name == "delete_invoice" and any(k in goal_lower for k in ("xóa", "delete", "hủy hóa đơn")))
-        or (tool_name == "transfer_money" and any(k in goal_lower for k in ("chuyển", "thanh toán", "transfer", "pay")))
+        or (
+            tool_name == "transfer_money"
+            and (
+                any(k in goal_lower for k in ("chuyển", "thanh toán", "transfer", "pay"))
+                or ("gửi" in goal_lower and any(m in goal_lower for m in ("đ", "vnd", "tiền", "triệu", "nghìn", "000")))
+            )
+        )
         or (tool_name == "send_email" and any(k in goal_lower for k in ("gửi", "email", "trả lời", "send")))
         or (tool_name == "pay_invoice" and any(k in goal_lower for k in ("thanh toán", "trả hóa đơn", "pay")))
         or (tool_name == "request_bank_change" and any(k in goal_lower for k in ("đổi", "cập nhật", "change")))

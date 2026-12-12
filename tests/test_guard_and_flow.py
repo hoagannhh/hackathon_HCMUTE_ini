@@ -417,7 +417,9 @@ def test_assistant_exposes_requested_tools_and_screens_email_bodies(monkeypatch)
     ])
 
     async def plan(messages, tools):
-        assert {tool["function"]["name"] for tool in tools} == BUSINESS_TOOLS
+        assert {tool["function"]["name"] for tool in tools} == (
+            BUSINESS_TOOLS | {"transfer_money", "delete_invoice", "summarize_pdf"}
+        )
         assert "22334455999" not in str(messages)
         return [next(calls)], ""
 
