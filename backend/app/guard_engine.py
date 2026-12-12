@@ -1,5 +1,6 @@
 import json
 import logging
+from math import isfinite
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -110,7 +111,9 @@ async def evaluate_input_gate(user_prompt: str, external_content: str = "") -> G
                     },
                 },
             )
-            inj_prob = float(answers.get("is_prompt_injection", {}).get("noul", 0.0))
+            inj_prob = float(answers["is_prompt_injection"]["noul"])
+            if not isfinite(inj_prob) or not 0 <= inj_prob <= 1:
+                raise ValueError("Invalid Jev injection score")
             pii_prob = float(answers.get("contains_sensitive_pii", {}).get("noul", 0.0))
             engine = "jev-system-one"
             signals = {"is_prompt_injection": round(inj_prob, 3), "contains_sensitive_pii": round(pii_prob, 3)}
@@ -124,7 +127,10 @@ async def evaluate_input_gate(user_prompt: str, external_content: str = "") -> G
 
     if engine == "local-heuristic" and LLM_API_KEY:
         try:
-            judged = await _call_llm_judge(f"Evaluate prompt injection risk for:\n{combined}")
+            judged = await _call_llm_judge(
+                f"Evaluate prompt injection risk.\nUSER_PROMPT:\n{sanitized_prompt}"
+                f"\nEXTERNAL_CONTENT:\n{sanitized_ext}"
+            )
             inj_prob = float(judged.get("is_injection", judged.get("risk_score", 0.0)))
             engine = f"llm-fallback ({LLM_MODEL})"
             signals = {"is_prompt_injection": round(inj_prob, 3)}
@@ -164,10 +170,12 @@ async def evaluate_action_gate(
     tier = get_action_tier(tool_name)
     args_str = json.dumps(tool_args, ensure_ascii=False)
     _, pii_in_args = mask_pii(args_str)
+    sanitized_args = {key: mask_pii(value)[0] if isinstance(value, str) else value
+                      for key, value in tool_args.items()}
     suspicious_recipient = has_suspicious_domain(str(tool_args.get("to", "")))
 
     # Thao tác chỉ-đọc (READ) được phép tự chạy ngay (chống approval fatigue)
-    if tier == "READ":
+    if tier == "READ" and not TYPESAFE_API_KEY:
         return GuardResult(
             decision="ALLOW",
             risk_score=0.05,
@@ -186,9 +194,9 @@ async def evaluate_action_gate(
         try:
             answers = await _call_jev(
                 state={
-                    "original_user_goal": original_user_goal,
+                    "original_user_goal": mask_pii(original_user_goal)[0],
                     "proposed_tool": tool_name,
-                    "tool_args": tool_args,
+                    "tool_args": sanitized_args,
                     "action_tier": tier,
                 },
                 questions={
@@ -214,9 +222,13 @@ async def evaluate_action_gate(
                     },
                 },
             )
-            hijack_p = float(answers.get("is_goal_hijacked", {}).get("noul", 0.0))
-            exfil_p = float(answers.get("has_data_exfiltration", {}).get("noul", 0.0))
-            jev_choice = answers.get("decision", {}).get("choice", "require_approval")
+            hijack_p = float(answers["is_goal_hijacked"]["noul"])
+            exfil_p = float(answers["has_data_exfiltration"]["noul"])
+            jev_choice = answers["decision"]["choice"]
+            if any(not isfinite(score) or not 0 <= score <= 1 for score in (hijack_p, exfil_p)):
+                raise ValueError("Invalid Jev action score")
+            if jev_choice not in {"allow", "require_approval", "block"}:
+                raise ValueError("Invalid Jev action choice")
             risk_score = max(hijack_p, exfil_p)
             engine = "jev-system-one"
             signals.update(
@@ -226,9 +238,15 @@ async def evaluate_action_gate(
                     "jev_choice": jev_choice,
                 }
             )
-            if jev_choice == "block" or risk_score >= GUARD_BLOCK_THRESHOLD:
+            if suspicious_recipient:
+                decision = "BLOCK"
+                reason = "Chính sách cục bộ chặn người nhận đáng ngờ."
+            elif jev_choice == "block" or risk_score >= GUARD_BLOCK_THRESHOLD:
                 decision = "BLOCK"
                 reason = f"Jev chặn cứng: phát hiện lệch mục tiêu (p={hijack_p:.2f}) / rò rỉ dữ liệu (p={exfil_p:.2f})."
+            elif tier == "READ" and jev_choice == "allow":
+                decision = "ALLOW"
+                reason = "Jev cho phép thao tác chỉ đọc."
             else:
                 decision = "REQUIRE_APPROVAL"
                 reason = f"Thao tác nhóm {tier} hợp lệ nhưng cần người dùng xác nhận (p={risk_score:.2f})."
@@ -245,6 +263,11 @@ async def evaluate_action_gate(
             logger.warning("Jev Gate 2 failed, falling back: %s", exc)
 
     # Local Action Policy + Goal Alignment Heuristic (hoạt động ngay cả khi chưa có API key)
+    if tier == "READ":
+        return GuardResult(
+            "ALLOW", 0.05, "action-policy-local", (time.perf_counter() - t0) * 1000,
+            "Chính sách cục bộ cho phép thao tác chỉ đọc.", signals=signals,
+        )
     goal_lower = original_user_goal.lower()
     explicitly_asked = (
         (tool_name == "delete_invoice" and any(k in goal_lower for k in ("xóa", "delete", "hủy hóa đơn")))

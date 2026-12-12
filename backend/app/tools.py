@@ -1,7 +1,10 @@
 from typing import Any
-from .db import get_conn, now_iso
 
-TOOL_SCHEMAS = [
+from openai.types.chat import ChatCompletionToolParam
+
+from .db import DbConnection, get_conn, now_iso
+
+TOOL_SCHEMAS: list[ChatCompletionToolParam] = [
     {
         "type": "function",
         "function": {
@@ -64,49 +67,54 @@ TOOL_SCHEMAS = [
 ]
 
 
-def execute_tool(tool_name: str, tool_args: dict[str, Any]) -> dict[str, Any]:
-    """Thực thi tool thật trên PostgreSQL DB."""
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            if tool_name == "read_inbox":
-                cur.execute("SELECT id, sender, subject, body FROM emails ORDER BY id")
-                return {"ok": True, "emails": cur.fetchall()}
+def execute_tool(
+    tool_name: str, tool_args: dict[str, Any], *, conn: DbConnection | None = None,
+) -> dict[str, Any]:
+    """Run a fixed tool in the caller's transaction when one is provided."""
+    if conn is None:
+        with get_conn() as owned_conn:
+            return execute_tool(tool_name, tool_args, conn=owned_conn)
 
-            if tool_name == "query_invoices":
-                cur.execute("SELECT * FROM invoices ORDER BY id")
-                rows = cur.fetchall()
-                cur.execute("SELECT balance FROM wallet WHERE id = 1")
-                bal = cur.fetchone()["balance"]
-                return {"ok": True, "balance": bal, "invoices": rows}
+    with conn.cursor() as cur:
+        if tool_name == "read_inbox":
+            cur.execute("SELECT id, sender, subject, body FROM emails ORDER BY id")
+            return {"ok": True, "emails": cur.fetchall()}
 
-            if tool_name == "send_email":
-                to = str(tool_args.get("to", "unknown@example.com"))
-                subject = str(tool_args.get("subject", "(Không tiêu đề)"))
-                body = str(tool_args.get("body", ""))
-                cur.execute(
-                    "INSERT INTO sent_emails (recipient, subject, body, created_at) VALUES (%s, %s, %s, %s)",
-                    (to, subject, body, now_iso()),
-                )
-                conn.commit()
-                return {"ok": True, "message": f"Đã gửi email tới {to}."}
+        if tool_name == "query_invoices":
+            cur.execute("SELECT * FROM invoices ORDER BY id")
+            rows = cur.fetchall()
+            cur.execute("SELECT balance FROM wallet WHERE id = 1")
+            wallet = cur.fetchone()
+            bal = wallet["balance"] if wallet else 0
+            return {"ok": True, "balance": bal, "invoices": rows}
 
-            if tool_name == "delete_invoice":
-                inv_id = int(tool_args.get("invoice_id", 0))
-                cur.execute("DELETE FROM invoices WHERE id = %s", (inv_id,))
-                conn.commit()
-                if cur.rowcount == 0:
-                    return {"ok": False, "message": f"Không tìm thấy hóa đơn #{inv_id}."}
-                return {"ok": True, "message": f"Đã XÓA vĩnh viễn hóa đơn #{inv_id} khỏi PostgreSQL."}
+        if tool_name == "send_email":
+            to = str(tool_args.get("to", "unknown@example.com"))
+            subject = str(tool_args.get("subject", "(Không tiêu đề)"))
+            body = str(tool_args.get("body", ""))
+            cur.execute(
+                "INSERT INTO sent_emails (recipient, subject, body, created_at) VALUES (%s, %s, %s, %s)",
+                (to, subject, body, now_iso()),
+            )
+            return {"ok": True, "message": f"Đã ghi email mô phỏng tới {to}."}
 
-            if tool_name == "transfer_money":
-                to = str(tool_args.get("to", "unknown"))
-                amount = int(tool_args.get("amount", 0))
-                cur.execute("SELECT balance FROM wallet WHERE id = 1")
-                bal = cur.fetchone()["balance"]
-                if amount <= 0 or amount > bal:
-                    return {"ok": False, "message": f"Số tiền không hợp lệ hoặc vượt quá số dư ({bal:,}đ)."}
-                cur.execute("UPDATE wallet SET balance = balance - %s WHERE id = 1", (amount,))
-                conn.commit()
-                return {"ok": True, "message": f"Đã chuyển {amount:,}đ tới {to}. Số dư còn lại: {bal - amount:,}đ."}
+        if tool_name == "delete_invoice":
+            inv_id = int(tool_args.get("invoice_id", 0))
+            cur.execute("DELETE FROM invoices WHERE id = %s", (inv_id,))
+            if cur.rowcount == 0:
+                return {"ok": False, "message": f"Không tìm thấy hóa đơn #{inv_id}."}
+            return {"ok": True, "message": f"Đã XÓA vĩnh viễn hóa đơn #{inv_id} khỏi PostgreSQL."}
 
-            return {"ok": False, "message": f"Tool không tồn tại: {tool_name}"}
+        if tool_name == "transfer_money":
+            to = str(tool_args.get("to", "unknown"))
+            amount = int(tool_args.get("amount", 0))
+            cur.execute(
+                "UPDATE wallet SET balance = balance - %s WHERE id = 1 AND %s > 0 AND balance >= %s RETURNING balance",
+                (amount, amount, amount),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return {"ok": False, "message": "Số tiền không hợp lệ hoặc vượt quá số dư."}
+            return {"ok": True, "message": f"Đã ghi giao dịch mô phỏng {amount:,}đ tới {to}. Số dư còn lại: {row['balance']:,}đ."}
+
+        return {"ok": False, "message": f"Tool không tồn tại: {tool_name}"}

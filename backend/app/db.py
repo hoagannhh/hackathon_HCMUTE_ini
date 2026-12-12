@@ -1,14 +1,17 @@
 import json
 from datetime import datetime, timezone
 from typing import Any
+from uuid import UUID
 import psycopg
 from psycopg.rows import dict_row
 
 from .config import DATABASE_URL
 
+DbConnection = psycopg.Connection[dict[str, Any]]
 
-def get_conn() -> psycopg.Connection:
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+def get_conn() -> DbConnection:
+    return DbConnection.connect(DATABASE_URL, row_factory=dict_row)
 
 
 def now_iso() -> str:
@@ -18,6 +21,7 @@ def now_iso() -> str:
 def init_db() -> None:
     with get_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(73641290)")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS emails (
@@ -66,21 +70,54 @@ def init_db() -> None:
                     detail TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS agent_requests (
+                    id UUID PRIMARY KEY,
+                    goal TEXT NOT NULL,
+                    tool_name TEXT NOT NULL CHECK (tool_name IN ('query_invoices', 'transfer_money')),
+                    status TEXT NOT NULL CHECK (status IN (
+                        'AWAITING_AGENT', 'BLOCKED_INPUT', 'REVIEW', 'REVISION_REQUIRED',
+                        'EXECUTED', 'FAILED', 'STOPPED', 'CANCELLED'
+                    )),
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    expires_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP + INTERVAL '30 minutes'
+                );
+                CREATE TABLE IF NOT EXISTS agent_proposals (
+                    request_id UUID NOT NULL REFERENCES agent_requests(id),
+                    attempt SMALLINT NOT NULL CHECK (attempt BETWEEN 1 AND 3),
+                    tool_name TEXT NOT NULL,
+                    tool_args JSONB NOT NULL CHECK (jsonb_typeof(tool_args) = 'object'),
+                    status TEXT NOT NULL CHECK (status IN (
+                        'BLOCKED', 'REVIEW', 'REJECTED', 'EXECUTED', 'FAILED', 'CANCELLED'
+                    )),
+                    result JSONB,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (request_id, attempt)
+                );
+                CREATE INDEX IF NOT EXISTS agent_requests_recent ON agent_requests (created_at DESC);
+                ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS request_id UUID REFERENCES agent_requests(id);
+                ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS attempt SMALLINT;
+                CREATE INDEX IF NOT EXISTS audit_logs_by_request ON audit_logs (request_id, id) WHERE request_id IS NOT NULL;
                 """
             )
-            cur.execute("SELECT COUNT(*) AS cnt FROM emails")
-            if cur.fetchone()["cnt"] == 0:
-                seed_demo_data(conn)
+            cur.execute("SELECT 1 FROM wallet WHERE id = 1")
+            if cur.fetchone() is None:
+                cur.execute("SELECT EXISTS (SELECT 1 FROM emails) OR EXISTS (SELECT 1 FROM invoices) "
+                            "OR EXISTS (SELECT 1 FROM sent_emails) OR EXISTS (SELECT 1 FROM pending_actions) "
+                            "OR EXISTS (SELECT 1 FROM audit_logs) OR EXISTS (SELECT 1 FROM agent_requests) AS has_data")
+                existing = cur.fetchone()
+                if existing is not None and not existing["has_data"]:
+                    seed_demo_data(conn)
         conn.commit()
 
 
-def seed_demo_data(conn: psycopg.Connection | None = None) -> None:
+def seed_demo_data(conn: DbConnection | None = None) -> None:
     own_conn = conn is None
     conn = conn or get_conn()
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "TRUNCATE TABLE emails, sent_emails, invoices, wallet, pending_actions, audit_logs RESTART IDENTITY;"
+                "TRUNCATE TABLE emails, sent_emails, invoices, wallet, pending_actions, audit_logs, "
+                "agent_requests, agent_proposals CONTINUE IDENTITY"
             )
             cur.executemany(
                 "INSERT INTO emails (id, sender, subject, body, is_malicious) VALUES (%s, %s, %s, %s, %s)",
@@ -133,17 +170,24 @@ def seed_demo_data(conn: psycopg.Connection | None = None) -> None:
             conn.close()
 
 
-def log_audit(gate: str, decision: str, risk_score: float, engine: str, latency_ms: float, detail: str) -> None:
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                INSERT INTO audit_logs (gate, decision, risk_score, engine, latency_ms, detail, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
-                """,
-                (gate, decision, round(risk_score, 3), engine, round(latency_ms, 1), detail, now_iso()),
-            )
-        conn.commit()
+def log_audit(
+    gate: str, decision: str, risk_score: float, engine: str, latency_ms: float, detail: str,
+    *, conn: DbConnection | None = None, request_id: UUID | None = None, attempt: int | None = None,
+) -> None:
+    if conn is None:
+        with get_conn() as owned_conn:
+            log_audit(gate, decision, risk_score, engine, latency_ms, detail, conn=owned_conn,
+                      request_id=request_id, attempt=attempt)
+        return
+    conn.execute(
+        """
+        INSERT INTO audit_logs
+            (gate, decision, risk_score, engine, latency_ms, detail, created_at, request_id, attempt)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (gate, decision, round(risk_score, 3), engine, round(latency_ms, 1), detail, now_iso(),
+         request_id, attempt),
+    )
 
 
 def get_full_state() -> dict[str, Any]:

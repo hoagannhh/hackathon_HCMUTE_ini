@@ -1,42 +1,78 @@
-# AgentGuard — Dual-Gate AI Agent Security (Hackathon HCMUTE 2026)
+# Jev Workspace
 
-Lớp khiên phòng thủ **2 cổng (Dual-Gate)** bảo vệ AI Agent cá nhân khỏi **Prompt Injection (trực tiếp & gián tiếp)**, **rò rỉ dữ liệu cá nhân (PII)** và **thao tác nguy hiểm ngoài ý muốn**.
+Jev Workspace là môi trường demo cho trợ lý AI cá nhân. Tại trang **Agent**, bạn có thể chạy Agent demo ngay hoặc tạo mã yêu cầu cho Agent trong Copilot Studio. Trang **Hoạt động Jev** hiển thị quyết định của từng cổng, phương án đã gửi, mục chờ duyệt và kết quả từ PostgreSQL.
 
-## Kiến trúc
-- **Cổng 1 (`Jev Input Guard`)**: Quét Prompt Injection & che PII trước khi đẩy dữ liệu lên LLM.
-- **AI Agent System (`System 2`)**: Suy luận & đề xuất `tool_call` (OpenAI-compatible: Gemini / Groq / FreeLLMAPI).
-- **Cổng 2 (`Jev Action Guard + Action Policy`)**: Đối chiếu mục tiêu gốc của người dùng với thao tác AI sắp gọi → `Allow (<0.45)` / `Human-in-the-Loop (0.45–0.85)` / `Auto-Block (≥0.85)`.
-- **Database**: **PostgreSQL 16** (chạy sẵn qua Docker Compose hoặc nối trực tiếp **Supabase PostgreSQL** qua `DATABASE_URL`).
+## Luồng bảo vệ
 
-## Chạy nhanh bằng Docker Compose *(Khuyên dùng)*
+```mermaid
+flowchart LR
+    U[Người dùng] --> G1[Jev Input Guard]
+    G1 -->|Cho phép| A[Agent]
+    G1 -->|Chặn| B[Dừng yêu cầu]
+    A --> G2[Jev Action Guard và chính sách]
+    G2 -->|Chặn phương án| A
+    G2 -->|Cần duyệt| H[Người dùng duyệt đề xuất]
+    H -->|Từ chối phương án| A
+    G2 -->|Cho phép| E[Executor]
+    H -->|Duyệt đúng đề xuất| E
+    E --> D[(PostgreSQL)]
+```
 
-```powershell
-Copy-Item .env.example .env
+Với Copilot, backend cố định mục tiêu đã che dữ liệu nhạy cảm và quyền cho từng mã yêu cầu. Agent gửi tối đa ba phương án gồm lượt đầu và hai lượt sửa. Mỗi phương án mới đi qua Cổng 2. Khi một phương án đang chờ duyệt, người dùng có thể duyệt đúng phương án đó, từ chối để Agent sửa, hoặc hủy toàn bộ yêu cầu. Yêu cầu còn hoạt động hết hạn sau 30 phút.
+
+Copilot có hai công cụ nghiệp vụ. **Tra cứu hóa đơn** trả mã hóa đơn, số tiền và trạng thái thanh toán. **Chuyển tiền mô phỏng** chỉ cập nhật số dư demo sau khi người dùng duyệt người nhận và số tiền. Quyết định hiển thị rõ công cụ kiểm tra thực tế đã dùng, gồm Jev khi gọi thành công và bộ kiểm tra dự phòng khi cần.
+
+## Chạy demo
+
+```bash
+test -f .env || cp .env.example .env
 docker compose up --build
 ```
-- Dashboard Demo: http://localhost:8501
-- Swagger API Docs: http://localhost:8000/docs
-- PostgreSQL: `localhost:5432` (`agentguard` / `agentguard`)
 
-## Chạy Local (Dev nhanh)
+- Giao diện tại http://localhost:8501.
+- Tài liệu API nội bộ tại http://localhost:8000/docs.
+- PostgreSQL demo lắng nghe trên cổng 5432 ở localhost.
+- Với PostgreSQL đi kèm Compose, bỏ dòng `DATABASE_URL` trong `.env` để backend dùng `postgres:5432`. Khi chạy backend bằng Python trên máy, cấu hình mặc định dùng `localhost:5432`.
+- Agent demo chạy bằng bộ mô phỏng khi thiếu khóa LLM. Đặt `TYPESAFE_API_KEY` để thử Jev và xem engine của từng quyết định trong giao diện.
 
-```powershell
-# 1. Tạo .env và bật riêng PostgreSQL bằng Docker (hoặc điền DATABASE_URL của Supabase vào .env)
-Copy-Item .env.example .env
-docker compose up -d postgres
+Để chạy Python cục bộ, khởi động riêng PostgreSQL bằng `docker compose up -d postgres`, rồi cài phụ thuộc từ thư mục gốc.
 
-# 2. Cài thư viện
+```bash
 pip install -r backend/requirements.txt -r frontend/requirements.txt
-
-# 3. Terminal 1: Chạy Backend FastAPI
-uvicorn app.main:app --app-dir backend --reload --port 8000
-
-# 4. Terminal 2: Chạy Frontend Streamlit
-streamlit run frontend/app.py
+uvicorn app.main:app --app-dir backend --port 8000
 ```
 
-## Chạy Test
+Mở một terminal khác tại thư mục gốc.
 
-```powershell
-pytest tests/ -v
+```bash
+cd frontend
+streamlit run app.py
 ```
+
+## Kết nối Agent trong Copilot Studio
+
+1. Tạo khóa ngẫu nhiên cho `COPILOT_AGENT_KEY` ở backend. Đặt `COPILOT_API_HOST` thành tên miền HTTPS của connector, ví dụ `agents.example.com`. Bật HTTPS ở gateway và chuyển tiếp đúng hai tuyến bên dưới. Giao diện, tuyến phê duyệt, endpoint dữ liệu demo và PostgreSQL chỉ phục vụ mạng nội bộ.
+2. Mở **Kết nối Copilot** trong Jev Workspace và tải Swagger 2.0. Nhập tệp vào REST API tool của Copilot Studio. Nếu REST API tool chưa có trong môi trường của bạn, nhập tệp vào Power Platform Custom connector rồi thêm hai action vào Agent. Chọn xác thực API key qua header `X-Agent-Key`; điền khóa trong kết nối của Power Platform. [REST API tools](https://learn.microsoft.com/en-us/microsoft-copilot-studio/agent-extend-action-rest-api), [Custom connector từ OpenAPI](https://learn.microsoft.com/en-us/connectors/custom-connectors/define-openapi-definition).
+3. Tạo một yêu cầu trong **Agent → Copilot Studio**, chọn quyền rồi gửi mã được cấp vào chat Copilot. Khi Agent trả về **chờ duyệt**, vào **Hoạt động Jev** để xem phương án và quyết định. Sau đó yêu cầu Copilot kiểm tra trạng thái của cùng mã.
+
+| Công cụ Copilot | Tuyến HTTPS | Dữ liệu cần truyền |
+| --- | --- | --- |
+| `GetJevRequest` | `GET /agent/requests/{request_id}` | Mã người dùng cung cấp |
+| `ProposeJevAction` | `POST /agent/requests/{request_id}/proposals` | `attempt`, `tool_name`, và với chuyển tiền thì thêm `recipient`, `amount` tính bằng đồng |
+
+Hướng dẫn cho Agent trong Copilot Studio có thể dùng đoạn sau.
+
+> Khi người dùng đưa mã Jev, gọi GetJevRequest. Dùng đúng allowed_tool và next_attempt để gửi một phương án qua ProposeJevAction. Nếu REVIEW, hướng người dùng về Jev Workspace để duyệt rồi gọi GetJevRequest khi họ yêu cầu kiểm tra lại. Nếu REVISION_REQUIRED, đọc feedback và chỉ gửi phương án khác khi vẫn đáp ứng đúng mục tiêu gốc. Báo thực thi thành công khi trạng thái là EXECUTED. Dừng nếu yêu cầu đã hết hạn, bị hủy, bị chặn tại đầu vào hoặc đã hết lượt.
+
+## PostgreSQL
+
+Backend tạo thêm schema khi khởi động. Các bảng email, hóa đơn, ví và hàng duyệt của Agent demo tiếp tục được dùng.
+
+- `agent_requests` lưu mã UUID, mục tiêu đã che dữ liệu nhạy cảm, quyền thao tác, trạng thái và hạn dùng.
+- `agent_proposals` lưu phương án từng lượt, tham số JSONB, trạng thái và kết quả. Khóa theo mã yêu cầu và số lượt giúp nhận diện lần gửi lại.
+- `audit_logs` thêm mã yêu cầu và số lượt để truy lại quyết định của từng cổng, phê duyệt và thực thi.
+- Executor ghi thay đổi dữ liệu, kết quả và audit trong cùng giao dịch PostgreSQL ở luồng Copilot. Khóa hàng yêu cầu khi duyệt giúp thao tác chỉ chạy một lần khi hai lượt duyệt đến cùng lúc.
+
+Bản này dùng dữ liệu mẫu và một workspace nội bộ cho người vận hành demo. Trước khi dùng với dữ liệu người dùng thật cần xác thực người dùng, gắn quyền theo chủ sở hữu bản ghi và cấp quyền PostgreSQL riêng cho Executor. Nút **Khôi phục dữ liệu demo** xóa lịch sử cùng dữ liệu của workspace đang kết nối.
+
+Chạy `pytest tests/ -v` với `DATABASE_URL` trỏ vào một PostgreSQL **dành riêng cho kiểm thử**. Các bài kiểm tra tích hợp khôi phục dữ liệu mẫu.

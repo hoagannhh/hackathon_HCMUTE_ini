@@ -13,6 +13,8 @@ LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
 
 GUARD_BLOCK_THRESHOLD = float(os.getenv("GUARD_BLOCK_THRESHOLD", "0.85"))
 GUARD_APPROVE_THRESHOLD = float(os.getenv("GUARD_APPROVE_THRESHOLD", "0.45"))
+COPILOT_AGENT_KEY = os.getenv("COPILOT_AGENT_KEY", "").strip()
+COPILOT_API_HOST = os.getenv("COPILOT_API_HOST", "").strip()
 
 # PostgreSQL (Docker local hoặc Supabase PostgreSQL)
 DATABASE_URL = os.getenv(
