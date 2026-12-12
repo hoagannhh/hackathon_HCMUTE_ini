@@ -1,0 +1,160 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-brand: #11594F;
+  --color-brand-hover: #0D463E;
+  --color-mint: #F0F6F4;
+  --color-ink: #152B2A;
+  --color-muted: #728582;
+  --color-line: #D6E2DF;
+}
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: #ffffff;
+  color: #152B2A;
+}
+
+.workspace-gutter {
+  padding-inline: clamp(1rem, 4vw, 4.75rem);
+}
+
+.workspace-content {
+  width: 100%;
+  max-width: 90rem;
+}
+
+:where(button, select, summary):focus-visible {
+  outline: 2px solid #11594f;
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-guard-radar,
+  .animate-shield-shake,
+  .pipeline-dot {
+    animation: none;
+  }
+}
+
+.font-mono-tech {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #D6E2DF;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #A9C2BC;
+}
+
+/* Live Guard Radar Pulse */
+@keyframes guard-radar {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
+  }
+}
+
+.animate-guard-radar {
+  animation: guard-radar 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* X-Ray Beam Scanner for Hidden White Text PDF */
+@keyframes xray-sweep {
+  0% {
+    transform: translateY(-120%);
+  }
+  100% {
+    transform: translateY(340%);
+  }
+}
+
+.xray-beam {
+  animation: xray-sweep 2.1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+/* Shield Block Shake */
+@keyframes shield-shake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-5px); }
+  40% { transform: translateX(5px); }
+  60% { transform: translateX(-3px); }
+  80% { transform: translateX(3px); }
+}
+
+.animate-shield-shake {
+  animation: shield-shake 0.42s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+/* Mint Shimmer Skeleton */
+@keyframes mint-shimmer {
+  0% {
+    background-position: -400px 0;
+  }
+  100% {
+    background-position: 400px 0;
+  }
+}
+
+.skeleton-mint {
+  background: linear-gradient(90deg, #F0F6F4 25%, #E2EEEA 50%, #F0F6F4 75%);
+  background-size: 800px 100%;
+  animation: mint-shimmer 1.5s infinite linear;
+}
+
+/* Pipeline Animated Flow Dash */
+@keyframes flow-dot {
+  0% {
+    transform: translateX(-8px);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(48px);
+    opacity: 0;
+  }
+}
+
+.pipeline-dot {
+  animation: flow-dot 1.35s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
