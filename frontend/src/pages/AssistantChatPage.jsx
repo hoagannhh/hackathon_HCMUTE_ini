@@ -89,7 +89,7 @@ const CALC_OPS = {
   percent_change: '→ % thay đổi',
 }
 
-function FormattedReply({ text }) {
+function FormattedReply({ text, stripAsciiChart = false }) {
   if (!text) return null
   const blocks = String(text).split(/(```[\s\S]*?```)/g)
   return (
@@ -97,6 +97,9 @@ function FormattedReply({ text }) {
       {blocks.map((block, bIdx) => {
         if (block.startsWith('```') && block.endsWith('```')) {
           const code = block.replace(/^```[^\n]*\n?/, '').replace(/\n?```$/, '')
+          if (stripAsciiChart && /[█▓▒░▇▆▅▄▃▂]/.test(code)) {
+            return null
+          }
           return (
             <pre
               key={bIdx}
@@ -908,7 +911,15 @@ export default function AssistantChatPage({
                           </div>
                         ) : (
                           <div className="rounded-2xl border border-[#D6E2DF] bg-white p-4 shadow-2xs">
-                            {req.reply && <FormattedReply text={req.reply} />}
+                            {req.reply && (
+                              <FormattedReply
+                                text={req.reply}
+                                stripAsciiChart={Boolean(
+                                  latestProposal?.result?.analytics?.chart_type ||
+                                    req.tool_history?.some((s) => s.result?.analytics?.chart_type),
+                                )}
+                              />
+                            )}
 
                             {req.status === 'CANCELLED' && (
                               <p className="text-xs font-medium text-[#728582]">
