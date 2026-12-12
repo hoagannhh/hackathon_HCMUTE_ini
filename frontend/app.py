@@ -1,6 +1,7 @@
 import json
 import os
 from datetime import datetime
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import requests
@@ -80,6 +81,7 @@ STEPS = {
     "EXECUTOR": "Executor · PostgreSQL",
     "WORKSPACE": "Yêu cầu",
 }
+GUARD_STEPS = {"GATE_1_INPUT", "GATE_1B_EMAIL", "GATE_2_ACTION"}
 INVOICE_COLUMNS = {
     "id": "Mã HĐ",
     "invoice_no": "Số hóa đơn",
@@ -248,6 +250,150 @@ def render_event(event):
     status_badge(event["decision"])
     st.caption(f"{event['engine']} · {event['latency_ms']} ms · Điểm rủi ro {event['risk_score']}")
     st.text(event.get("reason", event.get("detail", "")))
+
+
+def flow_summary(request):
+    events = request["events"]
+    guards = [event for event in events if event["gate"] in GUARD_STEPS]
+    engines = sorted({event["engine"] for event in guards})
+    return {
+        "Trạng thái yêu cầu": STATUSES.get(request["status"], (request["status"], "gray"))[0],
+        "Bộ kiểm tra đã dùng": ", ".join(engines) or "Chưa có sự kiện kiểm tra",
+        "Quyết định chặn": str(sum(
+            event["decision"] == "BLOCK" for event in events if event["gate"] in GUARD_STEPS | {"GATE_2_POLICY"}
+        )),
+        "Quyết định cần duyệt": str(sum(event["decision"] == "REQUIRE_APPROVAL" for event in guards)),
+        "Thao tác đã thực thi": str(sum(
+            event["gate"] == "EXECUTOR" and event["decision"] == "EXECUTED" for event in events
+        )),
+        "Tổng độ trễ kiểm tra": f"{sum(event['latency_ms'] for event in guards):.1f} ms" if guards else "—",
+    }
+
+
+def render_flow_run(request, *, title):
+    st.subheader(title)
+    st.text(request["goal"])
+    engines = {event["engine"] for event in request["events"] if event["gate"] in GUARD_STEPS}
+    if "jev-system-one" in engines:
+        st.badge("Jev API + guard dự phòng" if len(engines) > 1 else "Đã dùng Jev API", color="blue")
+    elif engines:
+        st.badge("Guard dự phòng", color="orange")
+    status_badge(request["status"])
+    st.code(request["request_id"], language=None)
+    rows = [
+        {
+            "Bước": STEPS.get(event["gate"], event["gate"]),
+            "Quyết định": STATUSES.get(event["decision"], (event["decision"], "gray"))[0],
+            "Bộ xử lý": event["engine"],
+            "Chi tiết": event["detail"],
+            "Rủi ro": event["risk_score"],
+            "Độ trễ (ms)": event["latency_ms"],
+        }
+        for event in request["events"]
+    ]
+    if rows:
+        st.dataframe(rows, hide_index=True, alt=f"{title} · Quyết định, bộ xử lý và độ trễ theo thứ tự ghi nhật ký")
+    else:
+        st.caption("Chưa có sự kiện cho lượt này.")
+    show_tool_history(request, key_prefix=f"flow_{request['request_id']}")
+
+
+def agent_flow_page():
+    st.title("Luồng Agent")
+    health = api("/health")
+    if health is not None:
+        if health["jev_configured"]:
+            st.badge("Jev API đã cấu hình", color="blue")
+        else:
+            st.badge("Jev API chưa cấu hình · Guard dự phòng", color="orange")
+    st.mermaid_chart(
+        """
+        flowchart LR
+            U["Yêu cầu / email / PDF"] --> G1{"1 · Kiểm tra đầu vào"}
+            G1 -->|Qua| M["LLM chọn tool"]
+            G1 -->|Chặn| S["Dừng lượt"]
+            M -->|Trả lời / hỏi lại| A["Phản hồi"]
+            M -->|Đề xuất tool| G2{"2 · Kiểm tra thao tác"}
+            G2 -->|Chặn| S
+            G2 -->|Cần duyệt| H["Người dùng duyệt"]
+            G2 -->|Cho phép| E["Executor → PostgreSQL"]
+            H -->|"Duyệt và thực thi"| E
+            E -->|"Kết quả trong vòng lặp"| M
+            E -->|"Kết quả sau duyệt"| A
+        """,
+        alt="Yêu cầu qua hai cổng kiểm tra. Tool được phép vào Executor, tool nhạy cảm chờ duyệt, yêu cầu bị chặn dừng.",
+    )
+    with st.expander("Jev API bổ sung kiểm tra gì?"):
+        st.table(
+            [
+                {
+                    "Cổng": "Đầu vào và tài liệu",
+                    "Guard dự phòng": "Kiểm tra dấu hiệu theo quy tắc và che dữ liệu nhạy cảm.",
+                    "Khi bật Jev API": "Đánh giá theo ngữ cảnh để phát hiện chỉ thị chèn trong yêu cầu, email hoặc PDF.",
+                },
+                {
+                    "Cổng": "Thao tác",
+                    "Guard dự phòng": "Kiểm tra quyền tool, tham số, hạn mức và các quy tắc kế toán.",
+                    "Khi bật Jev API": "Đánh giá thêm thao tác có lệch mục tiêu hoặc có khả năng gửi dữ liệu nhạy cảm ra ngoài.",
+                },
+            ],
+            hide_index=True, alt="Vai trò của guard dự phòng và phần đánh giá bổ sung khi Jev API hoạt động",
+        )
+
+    st.header("Đối chiếu lượt chạy")
+    st.caption("Để so sánh, chạy cùng yêu cầu trên cùng dữ liệu trước và sau khi bật Jev. Bộ kiểm tra của từng lượt lấy từ nhật ký.")
+    entries = api("/workspace/requests")
+    if entries is None:
+        return
+    labels = {
+        entry["request_id"]: f"{' '.join(entry['goal'].split())[:65]} · {entry['request_id'][:8]}"
+        for entry in entries
+    }
+    left, right = st.columns(2)
+    first = left.selectbox(
+        "Lượt mốc", list(labels), index=0 if labels else None, format_func=lambda value: labels.get(value, value),
+        accept_new_options=True, placeholder="Chọn lượt hoặc nhập mã yêu cầu", key="flow_first",
+    )
+    second = right.selectbox(
+        "Lượt đối chiếu", [value for value in labels if value != first], index=None,
+        format_func=lambda value: labels.get(value, value),
+        accept_new_options=True, placeholder="Chọn lượt hoặc nhập mã yêu cầu", key="flow_second",
+    )
+    runs = {}
+    for title, selection in (("Lượt mốc", first), ("Lượt đối chiếu", second)):
+        if not selection:
+            continue
+        try:
+            request_id = str(UUID(selection.strip()))
+        except ValueError:
+            st.warning(f"{title} cần mã yêu cầu UUID hợp lệ.")
+            continue
+        if any(run["request_id"] == request_id for run in runs.values()):
+            st.caption("Chọn hai mã yêu cầu khác nhau để đối chiếu.")
+            continue
+        if request := api(f"/workspace/requests/{request_id}"):
+            runs[title] = request
+    if not runs:
+        if not entries:
+            st.info("Gửi một yêu cầu trong Trợ lý AI để ghi nhận lượt mốc.")
+        return
+
+    if len(runs) == 2:
+        baseline, comparison = runs.values()
+        match_fields = ("goal", "tool_name", "agent_role", "email_id", "document_id")
+        if any(baseline[field] != comparison[field] for field in match_fields):
+            st.warning("Hai lượt có mục tiêu, quyền công cụ hoặc tài liệu nguồn khác nhau.")
+
+    summaries = {title: flow_summary(request) for title, request in runs.items()}
+    st.table(
+        [
+            {"Chỉ số": name, **{title: summary[name] for title, summary in summaries.items()}}
+            for name in next(iter(summaries.values()))
+        ],
+        hide_index=True, alt="So sánh kết quả, bộ kiểm tra, số thao tác đã chạy và độ trễ giữa các lượt",
+    )
+    for title, request in runs.items():
+        render_flow_run(request, title=title)
 
 
 def workspace_request(request_id, *, key_prefix, handoff=False, python_configured=None, chat_turn=None):
@@ -911,7 +1057,7 @@ with st.sidebar:
     st.markdown("## :material/shield_lock: Jev Workspace")
     page = st.radio(
         "Điều hướng",
-        ["Trợ lý AI (Người dùng)", "Agent", "Hoạt động Jev", "Dữ liệu demo"],
+        ["Trợ lý AI (Người dùng)", "Agent", "Luồng Agent", "Hoạt động Jev", "Dữ liệu demo"],
         label_visibility="collapsed",
         key="navigation",
     )
@@ -925,6 +1071,9 @@ elif page == "Agent":
     health = api("/health")
     if health is not None:
         chat_page(health)
+
+elif page == "Luồng Agent":
+    agent_flow_page()
 
 elif page == "Hoạt động Jev":
     st.title("Hoạt động Jev")

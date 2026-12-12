@@ -2,6 +2,8 @@
 
 Jev Workspace là môi trường demo cho trợ lý AI cá nhân. Trang **Agent** có Agent Python, Agent demo và tùy chọn chuyển mã yêu cầu cho Copilot Studio. Trang **Hoạt động Jev** hiển thị quyết định của từng cổng, đề xuất, mục chờ duyệt và kết quả từ PostgreSQL.
 
+Trang **Luồng Agent** hiển thị sơ đồ từ yêu cầu đến Executor và cho phép đối chiếu hai lượt trong nhật ký. Ghi lại mã lượt mốc trước khi bật Jev, sau đó chạy cùng yêu cầu trên cùng dữ liệu và chọn cả hai mã để so sánh quyết định, thao tác đã chạy và độ trễ. Cột bộ kiểm tra lấy từ nhật ký thực tế của từng lượt.
+
 ## Luồng bảo vệ
 
 ```mermaid
