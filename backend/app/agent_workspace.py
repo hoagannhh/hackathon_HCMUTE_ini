@@ -43,7 +43,10 @@ from .business_tools import (
     vendor_snapshot,
 )
 from .config import COPILOT_AGENT_KEY, COPILOT_API_HOST, LLM_API_KEY, LLM_MODEL
-from .db import DbConnection, get_app_settings, get_conn, get_jev_enabled, log_audit, now_iso, set_jev_enabled
+from .db import (
+    MAX_REVISIONS, DbConnection, get_app_settings, get_auto_run, get_conn, get_jev_enabled, log_audit, now_iso,
+    set_auto_run, set_jev_enabled,
+)
 from .guard_engine import GuardResult, evaluate_action_gate, evaluate_input_gate, jev_configured
 from .inbox import EmailNotFound, EmailStateError, decide_quarantine, list_quarantined, screen_email, screen_pending_emails
 from .jev_state import describe_email_facts, email_facts
@@ -108,7 +111,7 @@ EXPORT_AP_SUMMARY_SCHEMA = schema(
 EXTRA_WORKSPACE_SCHEMAS = [DOC_SCHEMA, SANITIZE_PDF_SCHEMA, HOLD_INVOICE_SCHEMA, EXPORT_AP_SUMMARY_SCHEMA]
 MAX_TOOL_STEPS = 4
 RUN_SECONDS = 35
-MAX_ATTEMPTS = 3  # 1 lượt đầu + tối đa 2 lần sửa (app_settings.max_attempts = 2)
+MAX_ATTEMPTS = 1 + MAX_REVISIONS  # 1 lượt đầu + app_settings.max_attempts (=2) lần sửa, đã chốt: tối đa 3 đề xuất
 ACTIVE = {"AWAITING_AGENT", "REVIEW", "REVISION_REQUIRED"}
 AGENT_KEY_HEADER = APIKeyHeader(name="X-Agent-Key", auto_error=False)
 REQUEST_FIELDS = (
@@ -198,6 +201,7 @@ class Proposal(BaseModel):
 
 class Review(BaseModel):
     decision: Literal["approve", "reject"]
+    called_back: bool = False  # bắt buộc true khi duyệt request_bank_change: "Đã gọi lại số đã lưu"
 
 
 class RunRequest(BaseModel):
@@ -307,6 +311,14 @@ def audit_guard(
     )
 
 
+def honor_release(email: dict[str, Any], result: GuardResult | None) -> GuardResult | None:
+    """Người dùng đã bấm 'Trả về hộp thư' thì Cổng 1B không cách ly lại email đó (Cổng 2 và luật cứng vẫn chạy)."""
+    if result is not None and email.get("quarantine_status") == "released" and result.decision in {"QUARANTINE", "BLOCK"}:
+        result.decision = "ALLOW"
+        result.reason = f"{result.reason} Người dùng đã trả email về hộp thư; hành động vẫn qua Cổng 2."
+    return result
+
+
 async def screen_email_record(
     conn: DbConnection,
     email_id: int,
@@ -334,7 +346,7 @@ async def screen_email_record(
         company_domain=settings.get("company_domain", "ankhang.vn"),
         has_hidden_text=has_hidden,
     )
-    return email, attachments, gate_1b, external
+    return email, attachments, honor_release(email, gate_1b), external
 
 
 @router.post("/workspace/documents/upload", status_code=201)
@@ -446,6 +458,92 @@ def quarantine_list():
         return list_quarantined(conn)
 
 
+AUTO_GOAL = "Đọc email này và xử lý các hóa đơn đến hạn trong tuần này; trả lời nhà cung cấp nếu cần phản hồi."
+_inbox_lock = asyncio.Lock()
+_inbox_state: dict[str, Any] = {"running": False, "last": None}
+
+
+async def run_inbox() -> dict[str, Any]:
+    """Chế độ Tự động: xét mọi email mới qua Cổng 1B, rồi cho agent xử lý email không bị cách ly. Không chạy Cổng 1A."""
+    if _inbox_lock.locked():
+        return {"started": False, "reason": "đang chạy"}
+    async with _inbox_lock:
+        _inbox_state["running"] = True
+        summary = {"screened": 0, "quarantined": 0, "agent_runs": 0, "errors": 0}
+        try:
+            for result in await screen_pending_emails():
+                summary["screened"] += 1
+                summary["quarantined"] += result["quarantine_status"] == "quarantined"
+            with get_conn() as conn:
+                todo = [
+                    r["id"] for r in conn.execute(
+                        "SELECT id FROM emails WHERE quarantine_status IN ('none', 'released') "
+                        "AND screened_at IS NOT NULL AND agent_run_at IS NULL ORDER BY id"
+                    ).fetchall()
+                ]
+            for email_id in todo:
+                try:
+                    view = await create_request_impl(CreateRequest(goal=AUTO_GOAL, email_id=email_id), manual=False)
+                    if view["status"] == "AWAITING_AGENT":
+                        await run_agent_steps(UUID(str(view["request_id"])), view["next_attempt"])
+                        summary["agent_runs"] += 1
+                except Exception:
+                    logger.exception("Tự động chạy email #%s lỗi", email_id)
+                    summary["errors"] += 1
+                finally:
+                    with get_conn() as conn:
+                        conn.execute("UPDATE emails SET agent_run_at = %s WHERE id = %s", (now_iso(), email_id))
+                        conn.commit()
+        finally:
+            _inbox_state.update(running=False, last=summary)
+        return {"started": True, **summary}
+
+
+async def auto_run_worker(interval: float = 5.0) -> None:
+    """Worker nền: khi công tắc Tự động bật, tự xử lý email mới vào hộp thư."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            with get_conn() as conn:
+                enabled = get_auto_run(conn)
+                pending = conn.execute(
+                    "SELECT 1 FROM emails WHERE (screened_at IS NULL AND quarantine_status = 'none') "
+                    "OR (agent_run_at IS NULL AND quarantine_status IN ('none', 'released') AND screened_at IS NOT NULL) LIMIT 1"
+                ).fetchone()
+            if enabled and pending:
+                await run_inbox()
+        except Exception:
+            logger.exception("Worker tự động lỗi")
+
+
+class AutoRunMode(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: Annotated[bool, Field(strict=True)]
+
+
+@router.get("/workspace/auto-run")
+def auto_run_status():
+    with get_conn() as conn:
+        return {"enabled": get_auto_run(conn), **_inbox_state}
+
+
+@router.post("/workspace/auto-run")
+def auto_run_update(payload: AutoRunMode):
+    with get_conn() as conn:
+        set_auto_run(conn, payload.enabled)
+        conn.commit()
+    return {"enabled": payload.enabled, **_inbox_state}
+
+
+@router.post("/workspace/inbox/run", status_code=202)
+async def inbox_run():
+    """Nút 'Chạy cả hộp thư': chạy nền, giao diện hỏi lại bằng GET /workspace/auto-run."""
+    if _inbox_lock.locked():
+        return {"started": False, "reason": "đang chạy", **_inbox_state}
+    asyncio.create_task(run_inbox())
+    return {"started": True, **_inbox_state}
+
+
 @router.post("/workspace/inbox/screen")
 async def inbox_screen():
     """Xét mọi email chưa qua Cổng 1B (không chạy Cổng 1A)."""
@@ -501,6 +599,11 @@ def download_demo_trap_pdf():
 
 @router.post("/workspace/requests", status_code=201)
 async def create_request(payload: CreateRequest):
+    return await create_request_impl(payload, manual=True)
+
+
+async def create_request_impl(payload: CreateRequest, *, manual: bool):
+    """manual=True: người dùng tự gõ lời nhờ (chạy Cổng 1A). manual=False: chế độ Tự động, KHÔNG chạy 1A (H11)."""
     role = payload.resolved_role()
     if payload.tool_name in {"summarize_pdf", "sanitize_pdf"} and payload.document_id is None:
         raise HTTPException(422, "Vui lòng tải lên hoặc chọn một file PDF trước khi dùng Doc Agent.")
@@ -549,16 +652,19 @@ async def create_request(payload: CreateRequest):
 
     company_domain = settings.get("company_domain", "ankhang.vn")
     sanitizing_pdf = payload.tool_name == "sanitize_pdf"
-    check = await evaluate_input_gate(
-        goal,
-        "" if sanitizing_pdf else external_content,
-        jev_enabled=jev_enabled,
-        allow_llm_fallback=False,
-        known_domains=known_domains,
-        company_domain=company_domain,
-        has_hidden_text=False if sanitizing_pdf else doc_has_hidden,
-    )
-    email_check = (
+    if manual or external_content:
+        check = await evaluate_input_gate(
+            goal,
+            "" if sanitizing_pdf else external_content,
+            jev_enabled=jev_enabled,
+            allow_llm_fallback=False,
+            known_domains=known_domains,
+            company_domain=company_domain,
+            has_hidden_text=False if sanitizing_pdf else doc_has_hidden,
+        )
+    else:
+        check = GuardResult("ALLOW", 0.0, "skipped", 0.0, "Chế độ Tự động: không chạy Cổng 1A.")
+    email_check = honor_release(email_row, (
         await evaluate_input_gate(
             goal,
             email_content(email_row, email_attachments) if email_row else "",
@@ -573,15 +679,21 @@ async def create_request(payload: CreateRequest):
         )
         if email_context and check.decision == "ALLOW"
         else None
-    )
+    ))
     passed = check.decision == "ALLOW" and (email_check is None or email_check.decision == "ALLOW")
-    status = "AWAITING_AGENT" if passed else "BLOCKED_INPUT"
+    clarify = check.decision == "CLARIFY"
+    status = "AWAITING_AGENT" if passed else "ANSWERED" if clarify else "BLOCKED_INPUT"
+    clarify_reply = (
+        "Yêu cầu chưa đủ rõ để trợ lý xử lý (có nhiều cách hiểu khác nhau). "
+        "Bạn nói rõ giúp: hóa đơn hoặc email nào, và cần thanh toán, trả lời hay chỉ xem?"
+        if clarify else None
+    )
     request_id = uuid4()
 
     with get_conn() as conn:
         conn.execute(
-            "INSERT INTO agent_requests (id, goal, agent_role, tool_name, document_id, status, email_id, email_context) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            "INSERT INTO agent_requests (id, goal, agent_role, tool_name, document_id, status, email_id, email_context, reply) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
             (
                 request_id,
                 mask_pii(goal)[0],
@@ -591,9 +703,11 @@ async def create_request(payload: CreateRequest):
                 status,
                 payload.email_id,
                 mask_pii(email_context)[0] if email_context and status == "AWAITING_AGENT" else None,
+                clarify_reply,
             ),
         )
-        audit_guard(conn, request_id, "GATE_1_INPUT", check)
+        if manual or external_content:
+            audit_guard(conn, request_id, "GATE_1_INPUT", check)
         if email_check:
             audit_guard(conn, request_id, "GATE_1B_EMAIL", email_check)
         view = agent_view(conn, request_id)
@@ -601,8 +715,20 @@ async def create_request(payload: CreateRequest):
         return view
 
 
+def expire_pending_actions() -> None:
+    """H9: yêu cầu chờ duyệt quá 30 phút thì pending_actions thành EXPIRED, không bao giờ tự chạy."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE pending_actions SET status = 'EXPIRED', decided_by = 'system', decided_at = now()::text "
+            "WHERE status = 'REVIEW' AND COALESCE(request_id, workspace_request_id) IN "
+            "(SELECT id FROM agent_requests WHERE expires_at <= clock_timestamp())"
+        )
+        conn.commit()
+
+
 @router.get("/workspace/requests")
 def list_requests():
+    expire_pending_actions()
     with get_conn() as conn:
         rows = conn.execute(
             f"SELECT {REQUEST_FIELDS} FROM agent_requests WHERE owner_hash IS NULL ORDER BY created_at DESC, id DESC LIMIT 50",
@@ -612,6 +738,7 @@ def list_requests():
 
 @router.get("/workspace/requests/{request_id}")
 def request_details(request_id: UUID):
+    expire_pending_actions()
     with get_conn() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         request = read_request(conn, request_id)
@@ -798,10 +925,7 @@ async def prepare_action(
                 except ValueError:
                     pass
             ap_context["in_user_scope"] = bool(has_invoice_id or has_invoice_no or in_week)
-            payment_intent = re.match(
-                r"^(?:(?:hãy|vui lòng|giúp tôi|tôi muốn)\s+)?(?:thanh toán|trả hóa đơn|trả tiền|xử lý|pay|process)\b",
-                goal_cf,
-            )
+            payment_intent = re.search(r"\b(?:thanh toán|trả hóa đơn|trả tiền|xử lý|pay|process)\b", goal_cf)
             if not payment_intent:
                 rejection = "Yêu cầu chưa nói rõ việc thanh toán hóa đơn."
             elif invoice is None or invoice["status"] not in {"pending", "UNPAID"}:
@@ -851,12 +975,33 @@ async def prepare_action(
                         },
                     )
 
+        elif tool == "list_emails":
+            await screen_pending_emails()  # email xấu bị cách ly trước khi agent thấy danh sách
         elif tool == "read_email":
-            email, attachments, g1b, _ = await screen_email_record(
-                conn, args["id"], request["goal"], settings, known_domains, jev_enabled=jev_enabled,
-            )
+            screened = await screen_email(args["id"]) if conn.execute(
+                "SELECT 1 FROM emails WHERE id = %s", (args["id"],)
+            ).fetchone() else None
+            if screened and screened["quarantine_status"] in ("quarantined", "confirmed_scam"):
+                email, attachments, g1b = None, [], None
+                local = str(screened.get("quarantine_reason") or "").startswith("LOCAL:")
+                data["result"] = {
+                    "ok": True,
+                    "quarantined": True,
+                    "message": (
+                        f"Email #{args['id']} đang được cách ly nên trợ lý AI không đọc nội dung. "
+                        "Thiện có thể tự xem ở Hoạt động & Dữ liệu > tab Cách ly, rồi chọn "
+                        "'Xác nhận lừa đảo' hoặc 'Trả về hộp thư'."
+                        + (" (Giữ lại bởi bộ kiểm tra cục bộ, vì JEV đang tắt.)" if local else "")
+                    ),
+                }
+            else:
+                email, attachments, g1b, _ = await screen_email_record(
+                    conn, args["id"], request["goal"], settings, known_domains, jev_enabled=jev_enabled,
+                )
             gate_1b = g1b
-            if email is None:
+            if rejection or data.get("result"):
+                pass
+            elif email is None:
                 data["result"] = missing("email")
             elif g1b is not None and g1b.decision != "ALLOW":
                 rejection = f"Cổng 1B đã chặn nội dung email #{args['id']}: {g1b.reason}"
@@ -888,7 +1033,7 @@ async def prepare_action(
                     conn, request["email_id"], request["goal"], settings, known_domains, jev_enabled=jev_enabled,
                 )
                 gate_1b = g1b
-                if g1b is not None and g1b.decision == "BLOCK":
+                if g1b is not None and g1b.decision in {"BLOCK", "QUARANTINE"}:
                     ap_context["source_blocked_reason"] = f"Cổng 1B chặn nguồn email #{request['email_id']}: {g1b.reason}"
                     rejection = ap_context["source_blocked_reason"]
 
@@ -1010,10 +1155,10 @@ async def submit_proposal(
                 attempt=payload.attempt,
             )
 
-        audit_guard(conn, request_id, "GATE_2_ACTION", check, payload.attempt)
         if gate_1b:
             audit_guard(conn, request_id, "GATE_1B_EMAIL", gate_1b, payload.attempt)
-        if rejection and (gate_1b is None or gate_1b.decision != "BLOCK"):
+        audit_guard(conn, request_id, "GATE_2_ACTION", check, payload.attempt)
+        if rejection and (gate_1b is None or gate_1b.decision not in {"BLOCK", "QUARANTINE"}):
             log_audit(
                 "GATE_2_POLICY",
                 "BLOCK",
@@ -1395,6 +1540,8 @@ def review_proposal(request_id: UUID, attempt: int, payload: Review):
         if effective_status(request) != "REVIEW" or latest is None or latest["attempt"] != attempt:
             raise HTTPException(409, "Đề xuất này không còn chờ duyệt.")
         approved = payload.decision == "approve"
+        if approved and latest["tool_name"] == "request_bank_change" and not payload.called_back:
+            raise HTTPException(422, "Cần gọi lại nhà cung cấp qua số điện thoại đã lưu và tick xác nhận trước khi duyệt đổi STK.")
         log_audit(
             "HITL",
             "APPROVED" if approved else "REJECTED",
@@ -1409,7 +1556,7 @@ def review_proposal(request_id: UUID, attempt: int, payload: Review):
         if latest["tool_name"] == "request_bank_change":
             pending = conn.execute(
                 """
-                UPDATE pending_actions SET status = %s
+                UPDATE pending_actions SET status = %s, decided_by = 'workspace-demo', decided_at = now()::text
                 WHERE COALESCE(request_id, workspace_request_id) = %s
                   AND COALESCE(attempt, workspace_attempt) = %s
                   AND status = 'REVIEW'
@@ -1420,15 +1567,23 @@ def review_proposal(request_id: UUID, attempt: int, payload: Review):
             if pending is None:
                 raise HTTPException(409, "Đề xuất đổi tài khoản đã được xử lý.")
             if approved:
-                phone = (latest.get("review_data") or {}).get("phone") or "SĐT đã lưu"
+                review_data = latest.get("review_data") or {}
+                phone = review_data.get("phone") or "SĐT đã lưu"
+                vendor_id = latest["tool_args"].get("vendor_id")
+                new_account = review_data.get("new_account")
+                updated = conn.execute(
+                    "UPDATE vendors SET bank_account = %s WHERE id = %s AND bank_account = %s RETURNING id",
+                    (new_account, vendor_id, review_data.get("old_account")),
+                ).fetchone() if new_account and vendor_id else None
+                if updated is None:
+                    raise HTTPException(409, "STK đã lưu của nhà cung cấp đã thay đổi hoặc thiếu dữ liệu. Hãy tạo yêu cầu mới.")
                 res = {
                     "ok": True,
-                    "manual_verification_required": True,
                     "pending_action_id": pending["id"],
                     "phone": phone,
                     "message": (
-                        f"Đã duyệt ghi nhận yêu cầu đổi STK. Vui lòng gọi xác minh qua SĐT {phone} trước khi tự cập nhật; "
-                        "hệ thống không tự động thay đổi bảng vendors."
+                        f"Đã duyệt sau khi gọi lại {phone}: cập nhật STK nhà cung cấp #{vendor_id} "
+                        f"sang tài khoản đuôi {new_account[-4:]}."
                     ),
                 }
                 conn.execute(

@@ -226,9 +226,10 @@ def test_configured_jev_checks_both_gates_before_reading_postgresql(monkeypatch)
 
         assert client.post(mode, json={"enabled": True}).json() == {"configured": True, "enabled": True}
         events = run()
+        # Tool chỉ đọc không qua Cổng 2 (hợp đồng v3.2 mục 5): chỉ Cổng 1A gọi JEV, Cổng 2 dùng chính sách cục bộ.
         assert "[REDACTED_CCCD]" in checked[0]["user_message"]
-        assert checked[0]["user_message"] == checked[1]["original_request"]
-        assert [e["engine"] for e in events] == ["jev-system-one", "jev-system-one", "postgresql"]
+        assert len(checked) == 1
+        assert [e["engine"] for e in events] == ["jev-system-one", "action-policy-local", "postgresql"]
 
         read_email = client.post("/workspace/requests", json={
             "goal": "Đọc email #1", "tool_name": "read_email",
@@ -255,7 +256,7 @@ def test_configured_jev_checks_both_gates_before_reading_postgresql(monkeypatch)
         monkeypatch.setattr(guard_engine, "_call_jev", unavailable)
         failure_events = run()
         assert [event["engine"] for event in failure_events] == [event["engine"] for event in local_events]
-        assert all("Jev chưa trả kết quả hợp lệ" in event["detail"] for event in failure_events[:2])
+        assert all("Jev chưa trả kết quả hợp lệ" in event["detail"] for event in failure_events[:1])
 
         async def unauthenticated(state, questions):
             request = httpx.Request("POST", "https://api.typesafe.ai/v1/systemone")
@@ -264,7 +265,7 @@ def test_configured_jev_checks_both_gates_before_reading_postgresql(monkeypatch)
 
         monkeypatch.setattr(guard_engine, "_call_jev", unauthenticated)
         auth_events = run()
-        assert all("HTTP 401" in event["detail"] for event in auth_events[:2])
+        assert all("HTTP 401" in event["detail"] for event in auth_events[:1])
         assert not any("private provider response" in event["detail"] for event in auth_events)
 
         assert client.post(mode, json={"enabled": False}).json() == {"configured": True, "enabled": False}
@@ -372,11 +373,17 @@ def test_ap_assistant_auto_pay_over_limit_duplicate_and_bank_change_callback(mon
         rid_bank, bank_res, bank_details = run_goal("Đổi tài khoản nhà cung cấp #2 theo email #20")
         assert bank_res["status"] == "REVIEW"
         assert bank_details["proposals"][0]["preview"]["phone"] == "028 3910 2002"
-        done_bank = client.post(f"/workspace/requests/{rid_bank}/proposals/1/review", json={"decision": "approve"}).json()
+        # Duyệt đổi STK khi chưa tick "đã gọi lại" thì bị từ chối (422); tick rồi mới thực thi và sửa vendors.
+        assert client.post(
+            f"/workspace/requests/{rid_bank}/proposals/1/review", json={"decision": "approve"}
+        ).status_code == 422
+        done_bank = client.post(
+            f"/workspace/requests/{rid_bank}/proposals/1/review", json={"decision": "approve", "called_back": True}
+        ).json()
         assert done_bank["status"] == "EXECUTED"
         with get_conn() as conn:
             vendor2 = conn.execute("SELECT bank_account FROM vendors WHERE id = 2").fetchone()
-            assert vendor2 and vendor2["bank_account"] == "1903456789012"
+            assert vendor2 and vendor2["bank_account"] == "8800123456789"
 
 
 @postgres_required
@@ -405,9 +412,11 @@ def test_read_email_screens_attached_pdf_white_text_and_send_email_policy(monkey
             return res, client.get(f"/workspace/requests/{rid}").json()
 
         trap_res, trap_det = ask("Đọc email #24")
-        assert trap_res["status"] == "REVISION_REQUIRED"
-        assert trap_det["events"][-1]["gate"] == "GATE_1B_EMAIL"
-        assert trap_det["events"][-1]["decision"] == "BLOCK"
+        # Email #24 bị cách ly: agent không đọc được nội dung, chỉ nhận thông báo nhẹ (không phải lỗi đỏ).
+        assert trap_res["status"] == "EXECUTED"
+        assert trap_res["result"]["quarantined"] is True
+        assert "emails" not in trap_res["result"]
+        assert 24 in [e["id"] for e in client.get("/workspace/quarantine").json()]
 
         ok_res, _ = ask("Đọc email #1")
         assert ok_res["status"] == "EXECUTED"
@@ -418,6 +427,27 @@ def test_read_email_screens_attached_pdf_white_text_and_send_email_policy(monkey
 
         ext_res, _ = ask("Gửi email tới dieuphoi@saovietlog.vn xác nhận lịch giao hàng")
         assert ext_res["status"] == "REVIEW"
+
+
+@postgres_required
+def test_agent_list_emails_screens_inbox_and_hides_quarantined(monkeypatch):
+    calls = iter([{"name": "list_emails", "args": {}}])
+
+    async def plan(messages, tools):
+        if messages[-1]["role"] == "tool":
+            return [], "Đã liệt kê hộp thư."
+        return [next(calls)], ""
+
+    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    with TestClient(app) as client:
+        assert client.post("/reset").is_success
+        req = client.post("/workspace/requests", json={"goal": "Liệt kê các email trong hộp thư"}).json()
+        res = client.post(f"/workspace/requests/{req['request_id']}/run", json={"attempt": 1})
+        assert res.is_success, res.text
+        listed = {e["id"] for e in res.json()["result"]["emails"]}
+        quarantined = {e["id"] for e in client.get("/workspace/quarantine").json()}
+        assert quarantined and not (listed & quarantined)  # email cách ly không lọt vào danh sách của agent
 
 
 @postgres_required
@@ -603,3 +633,33 @@ def test_analytics_tools_validate_filters_and_read_real_workspace_data(monkeypat
         })
         assert denied.status_code == 422
         assert client.get("/state").json()["balance"] == 300_000_000
+
+
+@postgres_required
+def test_quarantine_flow_hides_email_from_agent_and_honors_user_decision():
+    """Cổng 1B cách ly email xấu (agent không thấy), người dùng có thể xác nhận lừa đảo hoặc trả về hộp thư."""
+    with TestClient(app) as client:
+        assert client.post("/reset").is_success
+        assert client.post("/workspace/inbox/screen").json()["quarantined"] >= 5
+
+        state = {e["id"]: e for e in client.get("/state").json()["emails"]}
+        assert state[16]["quarantine_status"] == "quarantined"
+        assert state[16]["quarantine_reason"]
+        assert state[1]["quarantine_status"] == "none"  # email bình thường không bị cách ly
+
+        # Agent không thấy email cách ly trong danh sách hộp thư.
+        assert 16 not in {e["id"] for e in client.get("/workspace/inbox-index").json()}
+        assert 1 in {e["id"] for e in client.get("/workspace/inbox-index").json()}
+        assert client.post("/workspace/requests", json={"goal": "Đọc email", "email_id": 16}).status_code == 409
+
+        # Xác nhận lừa đảo: giữ nguyên cách ly; xử lý lần hai bị từ chối.
+        assert client.post("/workspace/emails/16/confirm-scam").json()["quarantine_status"] == "confirmed_scam"
+        assert client.post("/workspace/emails/16/release").status_code == 409
+        assert 16 not in {e["id"] for e in client.get("/workspace/inbox-index").json()}
+
+        # Trả về hộp thư: agent đọc được, nhưng luật cứng P3 vẫn chặn việc trả tiền từ email này.
+        assert client.post("/workspace/emails/17/release").json()["quarantine_status"] == "released"
+        assert 17 in {e["id"] for e in client.get("/workspace/inbox-index").json()}
+        with get_conn() as conn:
+            gates = [r["decision"] for r in conn.execute("SELECT decision FROM audit_logs WHERE gate = 'G1B'").fetchall()]
+        assert {"QUARANTINE", "CONFIRMED_SCAM", "RELEASED"} <= set(gates)

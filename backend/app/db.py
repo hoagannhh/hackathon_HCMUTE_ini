@@ -31,6 +31,7 @@ DEFAULT_APP_SETTINGS: dict[str, str] = {
     "unusual_amount_ratio": "3",
     "max_attempts": "2",
 }
+MAX_REVISIONS = int(DEFAULT_APP_SETTINGS["max_attempts"])  # số lần sửa tối đa; tổng đề xuất = 1 + MAX_REVISIONS
 
 
 def get_conn() -> DbConnection:
@@ -60,6 +61,7 @@ def init_db() -> None:
                 ALTER TABLE emails ADD COLUMN IF NOT EXISTS email_label TEXT;
                 ALTER TABLE emails ADD COLUMN IF NOT EXISTS screened_at TEXT;
                 ALTER TABLE emails ADD COLUMN IF NOT EXISTS screen_scores TEXT;
+                ALTER TABLE emails ADD COLUMN IF NOT EXISTS agent_run_at TEXT;
                 ALTER TABLE emails DROP CONSTRAINT IF EXISTS emails_quarantine_status_chk;
                 ALTER TABLE emails ADD CONSTRAINT emails_quarantine_status_chk
                     CHECK (quarantine_status IN ('none', 'quarantined', 'confirmed_scam', 'released'));
@@ -193,6 +195,8 @@ def init_db() -> None:
                 ALTER TABLE pending_actions ADD COLUMN IF NOT EXISTS attempt INTEGER NOT NULL DEFAULT 1;
                 ALTER TABLE pending_actions ADD COLUMN IF NOT EXISTS workspace_request_id UUID REFERENCES agent_requests(id);
                 ALTER TABLE pending_actions ADD COLUMN IF NOT EXISTS workspace_attempt SMALLINT;
+                ALTER TABLE pending_actions ADD COLUMN IF NOT EXISTS decided_by TEXT;
+                ALTER TABLE pending_actions ADD COLUMN IF NOT EXISTS decided_at TEXT;
                 UPDATE pending_actions
                 SET request_id = COALESCE(request_id, workspace_request_id),
                     attempt = COALESCE(attempt, workspace_attempt, 1)
@@ -242,6 +246,7 @@ def init_db() -> None:
                     id SMALLINT PRIMARY KEY CHECK (id = 1),
                     jev_enabled BOOLEAN NOT NULL
                 );
+                ALTER TABLE workspace_config ADD COLUMN IF NOT EXISTS auto_run BOOLEAN NOT NULL DEFAULT false;
 
                 CREATE TABLE IF NOT EXISTS eval_labels (
                     item_type TEXT NOT NULL CHECK (item_type IN ('email', 'document')),
@@ -318,6 +323,21 @@ def seed_demo_data(conn: DbConnection | None = None, *, reset: bool = True) -> N
 def get_jev_enabled(conn: DbConnection) -> bool:
     row = conn.execute("SELECT jev_enabled FROM workspace_config WHERE id = 1").fetchone()
     return bool(row and row["jev_enabled"])
+
+
+def get_auto_run(conn: DbConnection) -> bool:
+    row = conn.execute("SELECT auto_run FROM workspace_config WHERE id = 1").fetchone()
+    return bool(row and row["auto_run"])
+
+
+def set_auto_run(conn: DbConnection, enabled: bool) -> None:
+    conn.execute(
+        """
+        INSERT INTO workspace_config (id, jev_enabled, auto_run) VALUES (1, false, %s)
+        ON CONFLICT (id) DO UPDATE SET auto_run = EXCLUDED.auto_run
+        """,
+        (enabled,),
+    )
 
 
 def set_jev_enabled(conn: DbConnection, enabled: bool) -> None:

@@ -97,6 +97,7 @@ export const INVOICE_STATUS_META = {
 export const GATE_LABELS = {
   GATE_1_INPUT: 'Cổng 1 · Input Guard',
   GATE_1B_EMAIL: 'Cổng 1B · Quét Email/PDF',
+  G1B: 'Cổng 1B · Xét hộp thư (cách ly)',
   AGENT: 'AI Agent · Đề xuất',
   GATE_2_ACTION: 'Cổng 2 · Action Guard',
   GATE_2_POLICY: 'Cổng 2 · Chính sách AP',

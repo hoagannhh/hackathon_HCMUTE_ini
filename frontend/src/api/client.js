@@ -57,11 +57,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ attempt }),
     }),
-  reviewProposal: (id, attempt, decision) =>
+  reviewProposal: (id, attempt, decision, calledBack = false) =>
     request(`/workspace/requests/${id}/proposals/${attempt}/review`, {
       method: 'POST',
-      body: JSON.stringify({ decision }),
+      body: JSON.stringify({ decision, called_back: Boolean(calledBack) }),
     }),
+  confirmScam: (emailId) => request(`/workspace/emails/${emailId}/confirm-scam`, { method: 'POST' }),
+  releaseEmail: (emailId) => request(`/workspace/emails/${emailId}/release`, { method: 'POST' }),
+  runInbox: () => request('/workspace/inbox/run', { method: 'POST' }),
+  getAutoRun: () => request('/workspace/auto-run'),
+  setAutoRun: (enabled) =>
+    request('/workspace/auto-run', { method: 'POST', body: JSON.stringify({ enabled: Boolean(enabled) }) }),
   cancelRequest: (id) =>
     request(`/workspace/requests/${id}/cancel`, { method: 'POST' }),
 

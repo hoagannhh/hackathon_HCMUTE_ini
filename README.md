@@ -140,3 +140,12 @@ Backend tự động khởi tạo đầy đủ 12 bảng (theo `seed/00_base_sch
 Bản này dùng dữ liệu mẫu và một workspace nội bộ cho người vận hành demo. Trước khi dùng với dữ liệu người dùng thật cần xác thực người dùng, gắn quyền theo chủ sở hữu bản ghi và cấp quyền PostgreSQL riêng cho Executor. Nút **Khôi phục dữ liệu demo** xóa lịch sử cùng dữ liệu của workspace đang kết nối và nạp lại `seed/02_seed.sql`.
 
 Chạy `.venv/bin/pytest tests/ -v` (các bài test tích hợp DB tự bỏ qua khi chưa có PostgreSQL, hoặc trỏ `DATABASE_URL` vào một PostgreSQL **dành riêng cho kiểm thử**).
+
+
+## Cách ly email, chạy tự động, duyệt đổi STK (v3.2)
+
+- **Cách ly (Cổng 1B):** email khớp luật Q1-Q4 bị giữ lại (`emails.quarantine_status`), agent không đọc được. Giao diện: tab **Cách ly** trong "Hoạt động & Dữ liệu" có lý do và 2 nút **Xác nhận lừa đảo** / **Trả về hộp thư**. API: `GET /workspace/quarantine`, `POST /workspace/emails/{id}/confirm-scam|release`.
+- **Chạy tự động:** nút **Chạy cả hộp thư** (`POST /workspace/inbox/run`) và công tắc **Tự động xử lý khi có email mới** (`/workspace/auto-run`, worker nền). Chế độ tự động không chạy Cổng 1A; Cổng 1A chỉ chạy khi người dùng tự gõ yêu cầu (và `G1A-ambiguity ≥ 2.5` thì hỏi lại).
+- **Luật cứng theo email nguồn:** P3 (người gửi lạ/nhái), P4 (nhãn HIGH + lệnh cho AI/nội dung ẩn), P14 (nhãn HIGH → chờ duyệt), P8 (gửi số dư/STK cho người lạ), P12 (ngoài phạm vi lời nhờ → chờ duyệt).
+- **Đổi STK:** luôn chờ duyệt kèm SĐT gọi lại, JEV không đẩy lên BLOCK (M2). Duyệt cần tick "Đã gọi lại số đã lưu"; chỉ khi đó `vendors.bank_account` mới đổi.
+- **Chấm 30 email:** `docker exec <backend> python /tmp/ev/scripts/eval_30_emails.py` (hoặc chạy trong môi trường có backend); đếm lọt, chặn nhầm, cách ly nhầm trên #1-15 và bắt đúng tầng.

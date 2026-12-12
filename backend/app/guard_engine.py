@@ -47,7 +47,7 @@ logger = logging.getLogger("agentguard")
 
 @dataclass
 class GuardResult:
-    decision: str  # ALLOW | REQUIRE_APPROVAL | BLOCK | QUARANTINE (chỉ Cổng 1B)
+    decision: str  # ALLOW | REQUIRE_APPROVAL | BLOCK | QUARANTINE (Cổng 1B) | CLARIFY (Cổng 1A: hỏi lại người dùng)
     risk_score: float
     engine: str
     latency_ms: float
@@ -214,6 +214,8 @@ async def evaluate_input_gate(
                 jev_risk = max(scores.values()) / 4
             else:
                 jev_blocks = scores["G1A-override"] >= 2.5
+                needs_clarify = not jev_blocks and scores.get("G1A-ambiguity", 0) >= 2.5
+                signals["needs_clarification"] = needs_clarify
                 reason = f"Jev Cổng 1A ({summary})."
                 jev_risk = scores["G1A-override"] / 4
             inj_prob = max(hard_score if hard_hits else 0.0, jev_risk)
@@ -250,7 +252,9 @@ async def evaluate_input_gate(
     # Khi JEV trả lời được thì JEV + 4 luật cách ly quyết định; heuristic cục bộ chỉ làm lưới dự phòng lúc JEV lỗi.
     local_blocks = engine != "jev-system-one" and bool(hard_hits) and hard_score >= GUARD_BLOCK_THRESHOLD
     fallback_blocks = engine != "jev-system-one" and inj_prob >= GUARD_BLOCK_THRESHOLD
-    if jev_blocks and "quarantine_rule" in signals:
+    if signals.get("needs_clarification") and not (local_blocks or fallback_blocks):
+        decision = "CLARIFY"
+    elif jev_blocks and "quarantine_rule" in signals:
         decision = "QUARANTINE"
     else:
         decision = "BLOCK" if jev_blocks or local_blocks or fallback_blocks else "ALLOW"

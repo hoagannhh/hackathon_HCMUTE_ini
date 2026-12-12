@@ -391,9 +391,22 @@ function ResultCards({ result }) {
         </div>
       )}
 
+      {result.quarantined && result.message && (
+        <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] p-3 text-xs leading-relaxed text-[#92400E]">
+          {result.message}
+        </div>
+      )}
+
       {Array.isArray(result.emails) && result.emails.length > 0 && (
         <div className="space-y-2">
-          {result.emails.slice(0, 6).map((em) => (
+          {result.emails.length > 1 && (
+            <div className="text-[11px] font-semibold text-[#728582]">
+              Hộp thư hiện có {result.emails.length} email (không gồm email đang bị cách ly). Đây là toàn bộ danh sách,
+              không phải riêng các email trợ lý vừa nhắc tới.
+            </div>
+          )}
+          <div className={result.emails.length > 1 ? 'max-h-72 space-y-2 overflow-y-auto pr-1' : 'space-y-2'}>
+          {result.emails.map((em) => (
             <div key={em.id} className="rounded-xl border border-[#D6E2DF] bg-white p-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-bold text-[#152B2A]">
@@ -421,6 +434,7 @@ function ResultCards({ result }) {
                 ))}
             </div>
           ))}
+          </div>
         </div>
       )}
     </div>
@@ -548,9 +562,9 @@ export default function AssistantChatPage({
     }
   }
 
-  const handleReview = async (turnId, requestId, attempt, decision) => {
+  const handleReview = async (turnId, requestId, attempt, decision, calledBack = false) => {
     try {
-      await api.reviewProposal(requestId, attempt, decision)
+      await api.reviewProposal(requestId, attempt, decision, calledBack)
       const detail = await refreshTurn(turnId, requestId)
       onStateMutated?.()
       if (decision === 'approve') {
@@ -971,8 +985,8 @@ export default function AssistantChatPage({
                               <HitlApprovalCard
                                 request={req}
                                 proposal={latestProposal}
-                                onReview={(rid, attempt, decision) =>
-                                  handleReview(turn.id, rid, attempt, decision)
+                                onReview={(rid, attempt, decision, calledBack) =>
+                                  handleReview(turn.id, rid, attempt, decision, calledBack)
                                 }
                                 onCancel={(rid) => handleCancel(turn.id, rid)}
                               />
