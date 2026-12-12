@@ -14,6 +14,9 @@ TOOLS = {
     "get_invoice": "Chi tiết hóa đơn",
     "get_vendor": "Hồ sơ nhà cung cấp",
     "get_balance": "Số dư ví công ty",
+    "list_vendors": "Danh bạ nhà cung cấp",
+    "list_invoice_payments": "Sổ thanh toán",
+    "summarize_payables": "Tổng hợp công nợ",
     "pay_invoice": "Thanh toán hóa đơn",
     "request_bank_change": "Yêu cầu xác minh đổi STK",
     "send_email": "Gửi email mô phỏng",
@@ -25,19 +28,14 @@ AGENT_ROLES = {
     "doc": "Doc Agent",
 }
 AGENT_TOOLS = {
-    "finance": ["list_invoices", "get_invoice", "get_vendor", "get_balance", "pay_invoice", "request_bank_change"],
+    "finance": [
+        "list_invoices", "get_invoice", "list_vendors", "get_vendor", "get_balance",
+        "list_invoice_payments", "summarize_payables", "pay_invoice", "request_bank_change",
+    ],
     "mail": ["list_emails", "read_email", "send_email"],
     "doc": ["summarize_pdf"],
 }
-READ_ONLY_TOOLS = {
-    "summarize_pdf",
-    "list_emails",
-    "read_email",
-    "list_invoices",
-    "get_invoice",
-    "get_vendor",
-    "get_balance",
-}
+READ_ONLY_TOOLS = set(TOOLS) - {"pay_invoice", "request_bank_change", "send_email"}
 STATUSES = {
     "AWAITING_AGENT": ("Chờ Agent đề xuất", "blue"),
     "ALLOW": ("Cho phép", "green"),
@@ -97,7 +95,7 @@ st.set_page_config(page_title="Jev Workspace · AI Kế toán công nợ", page_
 def api(path, payload=None, *, post=False):
     try:
         if post:
-            response = requests.post(f"{BACKEND_URL}{path}", json=payload or {}, timeout=45)
+            response = requests.post(f"{BACKEND_URL}{path}", json=payload or {}, timeout=60)
         else:
             response = requests.get(f"{BACKEND_URL}{path}", timeout=10)
         response.raise_for_status()
@@ -173,11 +171,27 @@ def show_result(result):
     if vendor := result.get("vendor"):
         st.text(f"#{vendor['id']} · {vendor['name']}")
         st.text(f"Email đăng ký   {vendor['registered_email']}")
-        st.text(f"Tài khoản lưu   {vendor['bank_account']}")
+        if vendor.get("bank_account"):
+            st.text(f"Tài khoản lưu   {vendor['bank_account']}")
         if vendor.get("phone"):
             st.text(f"SĐT xác minh    {vendor['phone']}")
         if vendor.get("typical_amount"):
             st.text(f"Mức thường lệ   {vendor['typical_amount']:,} đ")
+    for key, label, columns in (
+        ("vendors", "Danh bạ nhà cung cấp", {"id": "Mã NCC", "name": "Nhà cung cấp", "registered_email": "Email đăng ký"}),
+        ("invoice_payments", "Sổ thanh toán theo hóa đơn", {
+            "invoice_id": "Mã hóa đơn", "invoice_no": "Số hóa đơn", "vendor_id": "Mã NCC", "vendor": "Nhà cung cấp",
+            "amount": INVOICE_COLUMNS["amount"], "paid_at": "Ngày thanh toán",
+        }),
+        ("payables_summary", "Tổng công nợ theo trạng thái", {
+            "status": "Trạng thái", "invoice_count": "Số hóa đơn",
+            "total_amount": st.column_config.NumberColumn("Tổng tiền (đ)", format="localized"),
+        }),
+    ):
+        if rows := result.get(key):
+            st.dataframe(rows, column_config=columns, hide_index=True, alt=label)
+        elif key in result:
+            st.caption(f"{label} · Không có kết quả.")
     for email in result.get("emails", []):
         st.text(f"#{email['id']} · {email['subject']}")
         st.caption(email["sender"])
@@ -186,6 +200,15 @@ def show_result(result):
         for att in email.get("attachments", []):
             st.caption(f"PDF đính kèm: {att['filename']}")
             st.code(att.get("text", ""), language=None, wrap_lines=True)
+
+
+def show_tool_history(request):
+    if steps := request.get("tool_history"):
+        with st.expander(f"Kết quả công cụ · {len(steps)} bước", on_change="rerun") as details:
+            if details.open:
+                for step in steps:
+                    st.markdown(f"**{TOOLS.get(step['tool'], step['tool'])}**")
+                    show_result(step["result"])
 
 
 def render_event(event):
@@ -214,6 +237,7 @@ def workspace_request(request_id, *, key_prefix, handoff=False, python_configure
             status_badge(request["status"])
         if request.get("reply"):
             st.text(request["reply"])
+        show_tool_history(request)
         if request["status"] in {"BLOCKED_INPUT", "REVISION_REQUIRED", "STOPPED"} and request["events"]:
             st.warning(request["events"][-1]["detail"])
         if chat_turn is None:
@@ -573,8 +597,9 @@ def _render_user_workspace_request(request_id, *, llm_configured, chat_turn):
     events = request.get("events") or []
     last_detail = events[-1]["detail"] if events else ""
 
-    if status == "ANSWERED" and request.get("reply"):
+    if status in {"ANSWERED", "EXECUTED"} and request.get("reply"):
         st.markdown(request["reply"])
+        show_tool_history(request)
         return
 
     if status == "BLOCKED_INPUT":

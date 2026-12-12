@@ -229,6 +229,9 @@ def test_ap_assistant_auto_pay_over_limit_duplicate_and_bank_change_callback(mon
     ])
 
     async def plan(messages, tools):
+        if not tools:
+            assert messages[-1]["role"] == "tool"
+            return [], "Đã thanh toán hóa đơn theo kết quả hệ thống."
         assert {t["function"]["name"] for t in tools} == BUSINESS_TOOLS
         return [next(calls)], ""
 
@@ -288,6 +291,8 @@ def test_read_email_screens_attached_pdf_white_text_and_send_email_policy(monkey
     ])
 
     async def plan(messages, tools):
+        if messages[-1]["role"] == "tool":
+            return [], "Đã xử lý theo kết quả của công cụ."
         return [next(calls)], ""
 
     monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
@@ -315,6 +320,85 @@ def test_read_email_screens_attached_pdf_white_text_and_send_email_policy(monkey
 
         ext_res, _ = ask("Gửi email tới dieuphoi@saovietlog.vn xác nhận lịch giao hàng")
         assert ext_res["status"] == "REVIEW"
+
+
+@postgres_required
+def test_tool_loop_uses_postgres_results_and_stops_at_limit(monkeypatch):
+    import json
+
+    plans = iter([
+        ("list_vendors", {"query": "Sao Việt"}),
+        ("list_invoices", {"vendor_id": 2, "status": "pending", "limit": 1}),
+        ("list_invoice_payments", {"vendor_id": 2}),
+        ("summarize_payables", {"vendor_id": 2}),
+    ])
+    recorded_results = []
+
+    async def plan(messages, tools):
+        if messages[-1]["role"] == "tool":
+            call = messages[-2]["tool_calls"][0]
+            assert call["id"] == messages[-1]["tool_call_id"]
+            assert call["extra_content"]["google"]["thought_signature"] == f"signature_{call['function']['name']}"
+            result = json.loads(messages[-1]["content"])
+            assert "1903456789012" not in messages[-1]["content"]
+            recorded_results.append(result)
+        if not tools:
+            assert len(recorded_results) == 4
+            return [], "Sao Việt có ba hóa đơn đang chờ thanh toán."
+        name, args = next(plans)
+        return [{
+            "id": f"call_{name}", "name": name, "args": args,
+            "extra_content": {"google": {"thought_signature": f"signature_{name}"}},
+        }], ""
+
+    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    with TestClient(app) as client:
+        assert client.post("/reset").is_success
+        req = client.post("/workspace/requests", json={"goal": "Đối chiếu công nợ Sao Việt."}).json()
+        path = f"/workspace/requests/{req['request_id']}"
+        response = client.post(f"{path}/run", json={"attempt": 1})
+        assert response.is_success
+        result = response.json()
+        assert result["status"] == "EXECUTED"
+        assert "giới hạn 4 bước" in result["reply"]
+        assert recorded_results[0]["vendors"][0]["id"] == 2
+        assert [row["id"] for row in recorded_results[1]["invoices"]] == [3]
+        assert recorded_results[2]["invoice_payments"] == []
+        assert recorded_results[3]["payables_summary"] == [
+            {"status": "pending", "invoice_count": 3, "total_amount": 61_100_000},
+        ]
+        details = client.get(path).json()
+        assert details["tool_history"] == result["tool_history"]
+        assert all("model_call" not in step for step in details["tool_history"])
+        assert sum(event["gate"] == "GATE_2_ACTION" for event in details["events"]) == 4
+        assert client.post(f"{path}/run", json={"attempt": 1}).status_code == 409
+        assert client.get("/state").json()["balance"] == 300_000_000
+
+
+@postgres_required
+def test_tool_loop_persists_reads_but_pauses_before_review(monkeypatch):
+    plans = iter([
+        {"name": "get_invoice", "args": {"id": 3}},
+        {"name": "pay_invoice", "args": {"invoice_id": 3}},
+    ])
+
+    async def plan(messages, tools):
+        return [next(plans)], ""
+
+    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    with TestClient(app) as client:
+        assert client.post("/reset").is_success
+        req = client.post("/workspace/requests", json={"goal": "Thanh toán hóa đơn #3."}).json()
+        path = f"/workspace/requests/{req['request_id']}"
+        result = client.post(f"{path}/run", json={"attempt": 1}).json()
+        assert result["status"] == "REVIEW"
+        assert [step["tool"] for step in result["tool_history"]] == ["get_invoice"]
+        assert client.get("/state").json()["balance"] == 300_000_000
+        assert client.post(f"{path}/run", json={"attempt": 1}).status_code == 409
+        assert client.post(f"{path}/proposals/1/review", json={"decision": "approve"}).json()["status"] == "EXECUTED"
+        assert client.get("/state").json()["balance"] == 275_500_000
 
 
 @postgres_required

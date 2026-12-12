@@ -146,6 +146,7 @@ def init_db() -> None:
                 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS email_id INTEGER REFERENCES emails(id);
                 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS email_context TEXT;
                 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS reply TEXT;
+                ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS tool_history JSONB NOT NULL DEFAULT '[]'::jsonb;
                 ALTER TABLE agent_requests ALTER COLUMN tool_name DROP NOT NULL;
                 ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_agent_role_check;
                 ALTER TABLE agent_requests ADD CONSTRAINT agent_requests_agent_role_check
@@ -154,7 +155,7 @@ def init_db() -> None:
                 ALTER TABLE agent_requests ADD CONSTRAINT agent_requests_tool_name_check CHECK (tool_name IN (
                     'query_invoices', 'transfer_money', 'delete_invoice', 'read_inbox', 'send_email', 'summarize_pdf',
                     'list_emails', 'read_email', 'list_invoices', 'get_invoice', 'get_vendor', 'get_balance',
-                    'pay_invoice', 'request_bank_change'
+                    'pay_invoice', 'request_bank_change', 'list_vendors', 'list_invoice_payments', 'summarize_payables'
                 ));
                 ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_status_check;
                 ALTER TABLE agent_requests ADD CONSTRAINT agent_requests_status_check CHECK (status IN (

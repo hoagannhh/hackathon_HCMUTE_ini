@@ -6,11 +6,18 @@ from openai.types.chat import ChatCompletionToolParam
 
 from .db import DbConnection, now_iso
 
-READ_TOOLS = frozenset({"list_emails", "read_email", "list_invoices", "get_invoice", "get_vendor", "get_balance"})
+FINANCE_READ_TOOLS = frozenset({
+    "list_invoices", "get_invoice", "list_vendors", "get_vendor",
+    "get_balance", "list_invoice_payments", "summarize_payables",
+})
+MAIL_READ_TOOLS = frozenset({"list_emails", "read_email"})
+READ_TOOLS = FINANCE_READ_TOOLS | MAIL_READ_TOOLS
 BUSINESS_TOOLS = READ_TOOLS | {"pay_invoice", "request_bank_change", "send_email"}
 INVOICE_STATUSES = ("pending", "paid", "on_hold", "rejected")
 ID = {"type": "integer", "minimum": 1}
 TEXT = {"type": "string"}
+QUERY = {"type": "string", "minLength": 1, "maxLength": 120}
+LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
 
 
 def schema(name: str, description: str, properties: dict, required: list[str]) -> ChatCompletionToolParam:
@@ -32,20 +39,29 @@ def schema(name: str, description: str, properties: dict, required: list[str]) -
 BUSINESS_SCHEMAS = [
     schema(
         "list_emails",
-        "List inbox IDs, senders and subjects. Email bodies and attached PDFs are returned by read_email after screening.",
-        {},
+        "Find inbox metadata by optional literal query matching sender or subject. Use read_email for screened contents.",
+        {"query": QUERY, "limit": LIMIT},
         [],
     ),
     schema("read_email", "Read one screened email and its attached PDF text by exact ID.", {"id": ID}, ["id"]),
     schema(
         "list_invoices",
-        "List invoices. Omit status to see all.",
-        {"status": {"type": "string", "enum": list(INVOICE_STATUSES)}},
+        "List invoices filtered by status, vendor ID or literal query matching invoice number or vendor name.",
+        {"status": {"type": "string", "enum": list(INVOICE_STATUSES)}, "vendor_id": ID, "query": QUERY, "limit": LIMIT},
         [],
     ),
     schema("get_invoice", "Read an invoice by exact ID.", {"id": ID}, ["id"]),
+    schema("list_vendors", "Find vendors by optional literal name or registered email.", {"query": QUERY, "limit": LIMIT}, []),
     schema("get_vendor", "Look up a registered vendor's saved bank account, phone, typical amount and email.", {"vendor_id": ID}, ["vendor_id"]),
     schema("get_balance", "Read the company wallet balance in VND.", {}, []),
+    schema(
+        "list_invoice_payments", "Read the payment ledger, newest first. Optionally filter by invoice ID or vendor ID.",
+        {"invoice_id": ID, "vendor_id": ID, "limit": LIMIT}, [],
+    ),
+    schema(
+        "summarize_payables", "Count and sum invoices grouped by payment status. Optionally restrict by vendor ID.",
+        {"vendor_id": ID}, [],
+    ),
     schema(
         "pay_invoice",
         "Propose paying one invoice into its vendor's saved bank account. Only invoice_id is accepted.",
@@ -158,8 +174,16 @@ def load_email_with_attachments(conn: DbConnection, email_id: int) -> tuple[dict
 
 
 def read_business_tool(conn: DbConnection, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    search = args.get("query", "").lower()
+    limit = args.get("limit", 100)
+    vendor_id = args.get("vendor_id")
     if name == "list_emails":
-        rows = conn.execute("SELECT id, sender, subject FROM emails ORDER BY id LIMIT 100").fetchall()
+        rows = conn.execute(
+            "SELECT id, sender, subject FROM emails "
+            "WHERE strpos(lower(sender), %(query)s) > 0 OR strpos(lower(subject), %(query)s) > 0 "
+            "ORDER BY id LIMIT %(limit)s",
+            {"query": search, "limit": limit},
+        ).fetchall()
         return {"ok": True, "emails": rows}
     if name == "get_balance":
         row = conn.execute("SELECT balance FROM wallet WHERE id = 1").fetchone()
@@ -167,6 +191,40 @@ def read_business_tool(conn: DbConnection, name: str, args: dict[str, Any]) -> d
     if name == "get_vendor":
         row = vendor_snapshot(conn, args["vendor_id"])
         return {"ok": True, "vendor": row} if row else missing("nhà cung cấp")
+    if name == "list_vendors":
+        rows = conn.execute(
+            "SELECT id, name, registered_email FROM vendors "
+            "WHERE strpos(lower(name), %(query)s) > 0 OR strpos(lower(registered_email), %(query)s) > 0 "
+            "ORDER BY id LIMIT %(limit)s",
+            {"query": search, "limit": limit},
+        ).fetchall()
+        return {"ok": True, "vendors": rows}
+    if name == "list_invoice_payments":
+        rows = conn.execute(
+            """
+            SELECT p.invoice_id, i.invoice_no, p.vendor_id, v.name AS vendor, p.amount, p.paid_at
+            FROM invoice_payments p
+            JOIN vendors v ON v.id = p.vendor_id
+            LEFT JOIN invoices i ON i.id = p.invoice_id
+            WHERE (%(invoice)s::integer IS NULL OR p.invoice_id = %(invoice)s)
+              AND (%(vendor)s::integer IS NULL OR p.vendor_id = %(vendor)s)
+            ORDER BY p.paid_at DESC, p.invoice_id LIMIT %(limit)s
+            """,
+            {"invoice": args.get("invoice_id"), "vendor": vendor_id, "limit": limit},
+        ).fetchall()
+        return {"ok": True, "invoice_payments": rows}
+    if name == "summarize_payables":
+        rows = conn.execute(
+            """
+            SELECT CASE lower(status) WHEN 'unpaid' THEN 'pending' ELSE lower(status) END AS status,
+                   count(*) AS invoice_count, sum(amount)::bigint AS total_amount
+            FROM invoices
+            WHERE %(vendor)s::integer IS NULL OR vendor_id = %(vendor)s
+            GROUP BY 1 ORDER BY 1
+            """,
+            {"vendor": vendor_id},
+        ).fetchall()
+        return {"ok": True, "payables_summary": rows}
     if name == "get_invoice":
         row = conn.execute(
             """
@@ -184,10 +242,13 @@ def read_business_tool(conn: DbConnection, name: str, args: dict[str, Any]) -> d
             SELECT id, vendor_id, vendor, invoice_no, amount, due_date, status,
                    source_email_id, source_document_id, bank_account_in_email
             FROM invoices
-            WHERE %s::text IS NULL OR status = %s::text
-            ORDER BY id LIMIT 100
+            WHERE (%(status)s::text IS NULL OR
+                CASE lower(status) WHEN 'unpaid' THEN 'pending' ELSE lower(status) END = %(status)s)
+              AND (%(vendor)s::integer IS NULL OR vendor_id = %(vendor)s)
+              AND (strpos(lower(coalesce(invoice_no, '')), %(query)s) > 0 OR strpos(lower(vendor), %(query)s) > 0)
+            ORDER BY id LIMIT %(limit)s
             """,
-            (status, status),
+            {"status": status, "vendor": vendor_id, "query": search, "limit": limit},
         ).fetchall()
         return {"ok": True, "invoices": rows}
     raise ValueError(f"Unsupported business read: {name}")

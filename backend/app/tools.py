@@ -2,6 +2,7 @@ from typing import Any
 
 from .business_tools import (
     BUSINESS_SCHEMAS,
+    READ_TOOLS,
     load_email_with_attachments,
     missing,
     pay_invoice,
@@ -27,7 +28,7 @@ def execute_tool(
             owned_conn.commit()
             return res
 
-    if tool_name in {"list_emails", "list_invoices", "get_invoice", "get_vendor", "get_balance"}:
+    if tool_name in READ_TOOLS - {"read_email"}:
         result = read_business_tool(conn, tool_name, tool_args)
         for email in result.get("emails", []):
             email["subject"] = mask_pii(email["subject"])[0]
