@@ -122,6 +122,14 @@ def init_db() -> None:
                 CREATE UNIQUE INDEX IF NOT EXISTS pending_workspace_proposal
                     ON pending_actions (workspace_request_id, workspace_attempt) WHERE workspace_request_id IS NOT NULL;
                 ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_agent_role_check;
+                ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_tool_name_check;
+                UPDATE agent_requests SET agent_role = 'finance'
+                    WHERE agent_role IS NULL OR agent_role NOT IN ('finance', 'mail', 'doc');
+                UPDATE agent_requests SET tool_name = 'read_inbox' WHERE tool_name = 'read_email';
+                UPDATE agent_requests SET tool_name = 'query_invoices'
+                    WHERE tool_name IS NULL OR tool_name NOT IN (
+                        'query_invoices', 'transfer_money', 'delete_invoice', 'read_inbox', 'send_email', 'summarize_pdf'
+                    );
                 ALTER TABLE agent_requests ADD CONSTRAINT agent_requests_agent_role_check
                     CHECK (agent_role IN ('finance', 'mail', 'doc', 'assistant', 'operator', 'viewer'));
                 UPDATE agent_requests SET agent_role = CASE
