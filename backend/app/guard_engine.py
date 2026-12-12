@@ -65,7 +65,7 @@ def jev_failure_reason(gate: str, exc: Exception) -> str:
         status = exc.response.status_code
         logger.warning("Jev %s failed, falling back (HTTP %s)", gate, status)
         if status == 401:
-            return "Jev trả HTTP 401: TypeSafe từ chối xác thực API key."
+            return "Jev trả HTTP 401: nhà cung cấp từ chối xác thực API key."
         return f"Jev trả lỗi HTTP {status}."
     logger.warning("Jev %s failed, falling back (%s)", gate, type(exc).__name__)
     if isinstance(exc, httpx.TimeoutException):
@@ -74,8 +74,8 @@ def jev_failure_reason(gate: str, exc: Exception) -> str:
 
 
 async def _call_jev(state: dict[str, Any], questions: dict[str, Any]) -> dict[str, Any]:
-    """Gọi TypeSafe System One bằng cấu hình riêng của backend."""
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    """Gọi Jev qua OpenRouter Decisions hoặc TypeSafe System One."""
+    async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(
             TYPESAFE_BASE_URL,
             headers={
@@ -88,7 +88,7 @@ async def _call_jev(state: dict[str, Any], questions: dict[str, Any]) -> dict[st
         payload = resp.json()
         answers = payload.get("answers") if isinstance(payload, dict) else None
         if not isinstance(answers, dict):
-            raise ValueError("TypeSafe response is missing the answers object")
+            raise ValueError("Jev response is missing the answers object")
         return answers
 
 

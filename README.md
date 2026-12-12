@@ -69,11 +69,13 @@ docker compose up --build
 
 ### Bật hoặc tắt Jev API
 
-1. Đặt `TYPESAFE_API_KEY` trong `.env.local` ở thư mục dự án. Key lấy từ [TypeSafe Console](https://console.typesafe.ai).
-2. Chạy `docker compose up -d --force-recreate --no-deps backend` để backend đọc key.
+1. Đặt `OPENROUTER_API_KEY` trong `.env.local` ở thư mục dự án để dùng cùng key với `test/test_jev_openrouter.py`. Có thể đặt `OPENROUTER_MODEL` (mặc định `~typesafe/jev-latest`). Backend gọi [OpenRouter Decisions API](https://openrouter.ai/docs/guides/community/jev-tutorial). Nếu dùng TypeSafe trực tiếp, đặt `TYPESAFE_API_KEY` lấy từ [TypeSafe Console](https://console.typesafe.ai) và để trống `OPENROUTER_API_KEY`.
+2. Chạy `docker compose up -d --build --force-recreate --no-deps backend` để backend nhận code và cấu hình mới.
 3. Tại **Luồng Agent**, bật **Bật Jev API** rồi gửi một yêu cầu. Lượt dùng Jev thành công có nhãn `jev-system-one` trong nhật ký.
 
 Công tắc áp dụng cho toàn workspace và lưu qua lần khởi động lại. Khi tắt hoặc API lỗi, các cổng dùng guard dự phòng. Nếu chạy backend trực tiếp bằng Python, đặt key trong `.env` hoặc biến môi trường của tiến trình rồi khởi động lại backend.
+
+`OPENROUTER_API_KEY` được ưu tiên hơn `TYPESAFE_*`. Với cấu hình cũ đặt key OpenRouter (`sk-or-...`) trong `TYPESAFE_API_KEY`, backend tự đổi endpoint/model TypeSafe mặc định sang OpenRouter; các endpoint/model tùy chỉnh vẫn được giữ.
 
 Khi Jev bật, backend dùng bộ câu hỏi `score` v3.2. Cổng 1A nhận lời nhờ đã che dữ liệu nhạy cảm. Cổng 1B nhận dữ kiện về người gửi và cờ nội dung ẩn cùng email/PDF trong `untrusted`. Cổng 2 nhận đề xuất đã lọc, các kết quả đối chiếu từ PostgreSQL và đề xuất bị từ chối ở lượt trước nếu có. Nhật ký lưu điểm từng câu. Các luật Q1–Q4 áp dụng khi nguồn được kiểm tra trong lượt yêu cầu hiện tại.
 

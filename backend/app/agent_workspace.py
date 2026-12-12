@@ -194,7 +194,7 @@ def workspace_jev_status():
 def update_workspace_jev(payload: JevMode):
     configured = jev_configured()
     if payload.enabled and not configured:
-        raise HTTPException(409, "Cần cấu hình TYPESAFE_API_KEY trong backend trước khi bật Jev API.")
+        raise HTTPException(409, "Cần cấu hình OPENROUTER_API_KEY hoặc TYPESAFE_API_KEY trong backend trước khi bật Jev API.")
     with get_conn() as conn:
         set_jev_enabled(conn, payload.enabled)
     return {"configured": configured, "enabled": payload.enabled}

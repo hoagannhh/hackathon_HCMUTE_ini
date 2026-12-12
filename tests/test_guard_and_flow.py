@@ -6,6 +6,7 @@ import pytest
 import httpx
 
 os.environ["TYPESAFE_API_KEY"] = ""
+os.environ["OPENROUTER_API_KEY"] = ""
 os.environ["LLM_API_KEY"] = ""
 
 ROOT = Path(__file__).resolve().parents[1]
