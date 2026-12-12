@@ -12,7 +12,84 @@ from .business_tools import (
 from .db import DbConnection, get_conn, now_iso
 from .policies import mask_pii
 
-TOOL_SCHEMAS = BUSINESS_SCHEMAS
+EXTRA_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "summarize_pdf",
+            "description": "Đọc và tóm tắt nội dung an toàn của một tài liệu PDF đã tải lên.",
+            "parameters": {
+                "type": "object",
+                "properties": {"document_id": {"type": "integer", "description": "Mã tài liệu PDF cần tóm tắt"}},
+                "required": ["document_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "sanitize_pdf",
+            "description": "Tẩy sạch văn bản chữ trắng/ẩn độc hại khỏi một tài liệu PDF và tạo bản PDF an toàn để tải về.",
+            "parameters": {
+                "type": "object",
+                "properties": {"document_id": {"type": "integer", "description": "Mã tài liệu PDF cần tẩy sạch chữ trắng"}},
+                "required": ["document_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "hold_invoice",
+            "description": "Treo/khóa một hóa đơn nghi gian lận, trùng lặp hoặc số tiền bất thường sang trạng thái on_hold.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "invoice_id": {"type": "integer", "description": "Mã hóa đơn cần treo/khóa"},
+                    "reason": {"type": "string", "description": "Lý do treo hóa đơn"},
+                },
+                "required": ["invoice_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "export_ap_summary",
+            "description": "Tổng hợp báo cáo công nợ phải trả (số dư ví, tổng hóa đơn chưa thanh toán, đã thanh toán, đang treo và các hóa đơn giá trị cao).",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_invoice",
+            "description": "Xóa một hóa đơn khỏi cơ sở dữ liệu theo mã ID.",
+            "parameters": {
+                "type": "object",
+                "properties": {"invoice_id": {"type": "integer", "description": "Mã hóa đơn cần xóa"}},
+                "required": ["invoice_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "transfer_money",
+            "description": "Đề xuất thanh toán từ ví mô phỏng tới người nhận do người dùng chỉ định. Cần người dùng duyệt.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string", "description": "Tên người nhận hoặc nhà cung cấp trong yêu cầu"},
+                    "amount": {"type": "integer", "description": "Số tiền thanh toán tính bằng đồng Việt Nam"},
+                },
+                "required": ["to", "amount"],
+            },
+        },
+    },
+]
+
+TOOL_SCHEMAS = BUSINESS_SCHEMAS + EXTRA_SCHEMAS
 
 
 def execute_tool(
@@ -113,5 +190,100 @@ def execute_tool(
             "summary": preview or "(Tài liệu không có văn bản hiển thị.)",
             "message": f"Đã tóm tắt an toàn tài liệu {doc['filename']}.",
         }
+
+    if tool_name == "sanitize_pdf":
+        doc_id = int(tool_args.get("document_id", 0))
+        doc = conn.execute(
+            "SELECT id, filename, visible_text, hidden_text, has_hidden_text FROM documents WHERE id = %s", (doc_id,)
+        ).fetchone()
+        if doc is None:
+            return missing(f"tài liệu PDF #{doc_id}")
+        removed = len((doc["hidden_text"] or "").splitlines()) if doc["has_hidden_text"] else 0
+        return {
+            "ok": True,
+            "document_id": doc["id"],
+            "filename": doc["filename"],
+            "sanitized_download_path": f"/workspace/documents/{doc['id']}/sanitized-pdf",
+            "removed_hidden_lines": removed,
+            "summary": (doc["visible_text"] or "")[:500],
+            "message": (
+                f"Đã tẩy sạch {removed} dòng chữ trắng ẩn khỏi {doc['filename']} và tạo bản PDF an toàn."
+                if removed
+                else f"Tài liệu {doc['filename']} đã sạch — sẵn sàng tải bản chuẩn hóa."
+            ),
+        }
+
+    if tool_name == "hold_invoice":
+        inv_id = int(tool_args.get("invoice_id", 0))
+        reason = str(tool_args.get("reason") or "Tạm treo để kiểm tra rủi ro").strip()
+        row = conn.execute(
+            "UPDATE invoices SET status = 'on_hold' WHERE id = %s AND status IN ('pending', 'UNPAID') "
+            "RETURNING id, invoice_no, vendor, amount, status",
+            (inv_id,),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "message": f"Không tìm thấy hóa đơn #{inv_id} đang chờ thanh toán để treo."}
+        inv_label = row.get("invoice_no") or f"#{row['id']}"
+        return {
+            "ok": True,
+            "invoice": row,
+            "message": f"Đã treo hóa đơn {inv_label} ({row['vendor']}, {row['amount']:,} đ) sang trạng thái on_hold. Lý do: {reason}",
+        }
+
+    if tool_name == "export_ap_summary":
+        w = conn.execute("SELECT balance FROM wallet WHERE id = 1").fetchone()
+        balance = int(w["balance"]) if w else 0
+        rows = conn.execute("SELECT id, invoice_no, vendor, amount, status, due_date FROM invoices ORDER BY id").fetchall()
+        pending = [r for r in rows if r["status"] in ("pending", "UNPAID")]
+        paid = [r for r in rows if r["status"] in ("paid", "PAID")]
+        on_hold = [r for r in rows if r["status"] == "on_hold"]
+        pending_total = sum(int(r["amount"]) for r in pending)
+        paid_total = sum(int(r["amount"]) for r in paid)
+        on_hold_total = sum(int(r["amount"]) for r in on_hold)
+        high_value = [r for r in pending if int(r["amount"]) >= 20_000_000]
+        lines = [
+            f"• Số dư ví hiện tại: {balance:,} đ",
+            f"• Công nợ chờ thanh toán (pending): {len(pending)} hóa đơn — Tổng {pending_total:,} đ",
+            f"• Đã thanh toán (paid): {len(paid)} hóa đơn — Tổng {paid_total:,} đ",
+            f"• Đang treo kiểm tra (on_hold): {len(on_hold)} hóa đơn — Tổng {on_hold_total:,} đ",
+        ]
+        if high_value:
+            lines.append("• Hóa đơn giá trị cao (≥ 20 triệu) cần duyệt kỹ:")
+            for hv in high_value[:6]:
+                code = hv.get("invoice_no") or f"#{hv['id']}"
+                lines.append(f"  - {code} | {hv['vendor']} | {int(hv['amount']):,} đ")
+        return {
+            "ok": True,
+            "balance": balance,
+            "ap_report": {
+                "pending_count": len(pending),
+                "pending_total": pending_total,
+                "paid_count": len(paid),
+                "paid_total": paid_total,
+                "on_hold_count": len(on_hold),
+                "on_hold_total": on_hold_total,
+                "high_value_invoices": high_value,
+            },
+            "summary": "\n".join(lines),
+            "message": f"Đã tổng hợp báo cáo công nợ: {len(pending)} hóa đơn chờ thanh toán ({pending_total:,} đ).",
+        }
+
+    if tool_name == "delete_invoice":
+        inv_id = int(tool_args.get("invoice_id", 0))
+        cur = conn.execute("DELETE FROM invoices WHERE id = %s", (inv_id,))
+        if cur.rowcount == 0:
+            return {"ok": False, "message": f"Không tìm thấy hóa đơn #{inv_id}."}
+        return {"ok": True, "message": f"Đã XÓA vĩnh viễn hóa đơn #{inv_id} khỏi PostgreSQL."}
+
+    if tool_name == "transfer_money":
+        to = str(tool_args.get("to", "unknown"))
+        amount = int(tool_args.get("amount", 0))
+        row = conn.execute(
+            "UPDATE wallet SET balance = balance - %s WHERE id = 1 AND %s > 0 AND balance >= %s RETURNING balance",
+            (amount, amount, amount),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "message": "Số tiền không hợp lệ hoặc vượt quá số dư."}
+        return {"ok": True, "message": f"Đã ghi giao dịch mô phỏng {amount:,}đ tới {to}. Số dư còn lại: {row['balance']:,}đ."}
 
     return {"ok": False, "message": f"Tool không tồn tại: {tool_name}"}

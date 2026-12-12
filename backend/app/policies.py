@@ -20,6 +20,9 @@ ACTION_RISK_TIERS: dict[str, str] = {
     "read_inbox": "READ",
     "query_invoices": "READ",
     "summarize_pdf": "READ",
+    "sanitize_pdf": "READ",
+    "export_ap_summary": "READ",
+    "hold_invoice": "WRITE",
     "delete_invoice": "HIGH_RISK",
     "transfer_money": "HIGH_RISK",
 }

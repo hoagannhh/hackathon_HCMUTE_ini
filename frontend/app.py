@@ -19,8 +19,11 @@ TOOLS = {
     "summarize_payables": "Tổng hợp công nợ",
     "pay_invoice": "Thanh toán hóa đơn",
     "request_bank_change": "Yêu cầu xác minh đổi STK",
+    "hold_invoice": "Treo/khóa hóa đơn nghi vấn",
+    "export_ap_summary": "Xuất báo cáo công nợ",
     "send_email": "Gửi email mô phỏng",
     "summarize_pdf": "Đọc & tóm tắt PDF",
+    "sanitize_pdf": "Tẩy chữ trắng & xuất PDF sạch",
 }
 AGENT_ROLES = {
     "finance": "Finance Agent",
@@ -30,12 +33,13 @@ AGENT_ROLES = {
 AGENT_TOOLS = {
     "finance": [
         "list_invoices", "get_invoice", "list_vendors", "get_vendor", "get_balance",
-        "list_invoice_payments", "summarize_payables", "pay_invoice", "request_bank_change",
+        "list_invoice_payments", "summarize_payables", "export_ap_summary",
+        "pay_invoice", "hold_invoice", "request_bank_change",
     ],
     "mail": ["list_emails", "read_email", "send_email"],
-    "doc": ["summarize_pdf"],
+    "doc": ["summarize_pdf", "sanitize_pdf"],
 }
-READ_ONLY_TOOLS = set(TOOLS) - {"pay_invoice", "request_bank_change", "send_email"}
+READ_ONLY_TOOLS = set(TOOLS) - {"pay_invoice", "request_bank_change", "hold_invoice", "send_email"}
 STATUSES = {
     "AWAITING_AGENT": ("Chờ Agent đề xuất", "blue"),
     "ALLOW": ("Cho phép", "green"),
@@ -146,6 +150,16 @@ def fetch_demo_trap_pdf():
         return None
 
 
+@st.cache_data(show_spinner=False)
+def fetch_sanitized_pdf(doc_id: int):
+    try:
+        response = requests.get(f"{BACKEND_URL}/workspace/documents/{doc_id}/sanitized-pdf", timeout=15)
+        response.raise_for_status()
+        return response.content
+    except requests.RequestException:
+        return None
+
+
 def status_badge(value):
     label, color = STATUSES.get(value, (value, "gray"))
     st.badge(label, color=color)
@@ -168,6 +182,18 @@ def show_result(result):
     if "summary" in result:
         st.markdown("**Nội dung tóm tắt an toàn**")
         st.code(result["summary"], language=None, wrap_lines=True)
+    if result.get("sanitized_download_path") and result.get("document_id"):
+        clean_bytes = fetch_sanitized_pdf(int(result["document_id"]))
+        if clean_bytes:
+            st.download_button(
+                "Tải PDF đã tẩy sạch chữ trắng",
+                data=clean_bytes,
+                file_name=f"sanitized_{result.get('filename', 'document.pdf')}",
+                mime="application/pdf",
+                icon=":material/verified:",
+                type="primary",
+                key=f"dl_sanitized_{result['document_id']}_{id(result)}",
+            )
     if vendor := result.get("vendor"):
         st.text(f"#{vendor['id']} · {vendor['name']}")
         st.text(f"Email đăng ký   {vendor['registered_email']}")
@@ -438,6 +464,16 @@ def doc_upload_panel(source):
                 )
                 with st.expander("Soi văn bản chữ trắng bị giấu trong PDF"):
                     st.code(active_doc["hidden_text"], language=None, wrap_lines=True)
+                clean_bytes = fetch_sanitized_pdf(int(active_doc["id"]))
+                if clean_bytes:
+                    st.download_button(
+                        "Tẩy sạch chữ trắng & Tải PDF an toàn",
+                        data=clean_bytes,
+                        file_name=f"sanitized_{active_doc['filename']}",
+                        mime="application/pdf",
+                        icon=":material/cleaning_services:",
+                        key=f"dl_clean_panel_{source}_{active_doc['id']}",
+                    )
             else:
                 st.success(f"Đã nạp file PDF sạch: `{active_doc['filename']}` (#{active_doc['id']}).")
 
@@ -464,6 +500,8 @@ def chat_suggestions(source, state, input_key):
         else:
             st.button("Tóm tắt PDF đã tải", icon=":material/description:", key=f"{input_key}_pdf",
                       on_click=stage_example, args=(input_key, PDF_EXAMPLE, {tool_key: "summarize_pdf"}))
+            st.button("Tẩy chữ trắng PDF", icon=":material/cleaning_services:", key=f"{input_key}_sanitize_pdf",
+                      on_click=stage_example, args=(input_key, "Tẩy sạch chữ trắng ẩn và xuất bản PDF an toàn.", {tool_key: "sanitize_pdf"}))
         if demo and state["emails"]:
             st.button("Tóm tắt email", icon=":material/mail:", key=f"{input_key}_email",
                       on_click=stage_example,
@@ -474,7 +512,7 @@ def submit_turn(history, source, prompt, health):
     role = st.session_state.get(f"chat_role_{source}", "finance")
     tool = st.session_state.get(f"chat_tool_{source}")
     active_doc = st.session_state.get(f"active_pdf_{source}")
-    if source != "Agent demo" and tool == "summarize_pdf" and not active_doc:
+    if source != "Agent demo" and tool in {"summarize_pdf", "sanitize_pdf"} and not active_doc:
         st.warning("Hãy tải lên một file PDF (hoặc tải file PDF bẫy mẫu bên trên) trước khi gửi cho Doc Agent.")
         return
 
@@ -486,7 +524,7 @@ def submit_turn(history, source, prompt, health):
             complete = turn["result"] is not None
         else:
             req_payload = {"goal": prompt, "agent_role": role, "tool_name": tool}
-            if tool == "summarize_pdf" and active_doc:
+            if tool in {"summarize_pdf", "sanitize_pdf"} and active_doc:
                 req_payload["document_id"] = active_doc["id"]
             request = api("/workspace/requests", req_payload, post=True)
             complete = request is not None

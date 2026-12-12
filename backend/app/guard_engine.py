@@ -474,6 +474,7 @@ async def evaluate_action_gate(
     goal_lower = original_user_goal.lower()
     explicitly_asked = (
         (tool_name == "delete_invoice" and any(k in goal_lower for k in ("xóa", "delete", "hủy hóa đơn")))
+        or (tool_name == "hold_invoice" and any(k in goal_lower for k in ("treo", "khóa", "tạm giữ", "hold", "nghi ngờ")))
         or (
             tool_name == "transfer_money"
             and (
