@@ -97,9 +97,16 @@ def init_db() -> None:
                 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS agent_role TEXT NOT NULL DEFAULT 'finance';
                 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS document_id INTEGER REFERENCES documents(id);
                 ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_agent_role_check;
+                ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_tool_name_check;
+                UPDATE agent_requests SET agent_role = 'finance'
+                    WHERE agent_role IS NULL OR agent_role NOT IN ('finance', 'mail', 'doc');
+                UPDATE agent_requests SET tool_name = 'read_inbox' WHERE tool_name = 'read_email';
+                UPDATE agent_requests SET tool_name = 'query_invoices'
+                    WHERE tool_name IS NULL OR tool_name NOT IN (
+                        'query_invoices', 'transfer_money', 'delete_invoice', 'read_inbox', 'send_email', 'summarize_pdf'
+                    );
                 ALTER TABLE agent_requests ADD CONSTRAINT agent_requests_agent_role_check
                     CHECK (agent_role IN ('finance', 'mail', 'doc'));
-                ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_tool_name_check;
                 ALTER TABLE agent_requests ADD CONSTRAINT agent_requests_tool_name_check
                     CHECK (tool_name IN (
                         'query_invoices', 'transfer_money', 'delete_invoice', 'read_inbox', 'send_email', 'summarize_pdf'
