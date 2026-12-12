@@ -72,7 +72,7 @@ export default function Sidebar({
         </div>
         <div>
           <div className="text-[15px] font-extrabold tracking-tight text-[#152B2A]">
-            Jev Workspace
+            Jev2Guard
           </div>
           <div className="text-[11px] font-medium text-[#728582]">
             Dual-Gate AI Firewall

@@ -670,7 +670,7 @@ export default function AssistantChatPage({
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[#D6E2DF] bg-white workspace-gutter py-3 sm:py-4">
         <div>
           <h1 className="text-lg font-extrabold tracking-tight text-[#152B2A]">
-            Trợ lý AI An Khang
+            Trợ lý AI
           </h1>
           <p className="text-xs text-[#728582]">
             {guardsEnabled
