@@ -202,9 +202,13 @@ def show_result(result):
             st.code(att.get("text", ""), language=None, wrap_lines=True)
 
 
-def show_tool_history(request):
+def show_tool_history(request, *, key_prefix):
     if steps := request.get("tool_history"):
-        with st.expander(f"Kết quả công cụ · {len(steps)} bước", on_change="rerun") as details:
+        with st.expander(
+            f"Kết quả công cụ · {len(steps)} bước",
+            key=f"{key_prefix}_tool_history",
+            on_change="rerun",
+        ) as details:
             if details.open:
                 for step in steps:
                     st.markdown(f"**{TOOLS.get(step['tool'], step['tool'])}**")
@@ -237,7 +241,7 @@ def workspace_request(request_id, *, key_prefix, handoff=False, python_configure
             status_badge(request["status"])
         if request.get("reply"):
             st.text(request["reply"])
-        show_tool_history(request)
+        show_tool_history(request, key_prefix=key_prefix)
         if request["status"] in {"BLOCKED_INPUT", "REVISION_REQUIRED", "STOPPED"} and request["events"]:
             st.warning(request["events"][-1]["detail"])
         if chat_turn is None:
@@ -599,7 +603,7 @@ def _render_user_workspace_request(request_id, *, llm_configured, chat_turn):
 
     if status in {"ANSWERED", "EXECUTED"} and request.get("reply"):
         st.markdown(request["reply"])
-        show_tool_history(request)
+        show_tool_history(request, key_prefix=f"user_ws_{request_id}")
         return
 
     if status == "BLOCKED_INPUT":
