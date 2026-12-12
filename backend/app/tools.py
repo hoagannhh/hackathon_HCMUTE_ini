@@ -1,148 +1,116 @@
 from typing import Any
 
-from openai.types.chat import ChatCompletionToolParam
-
+from .business_tools import (
+    BUSINESS_SCHEMAS,
+    load_email_with_attachments,
+    missing,
+    pay_invoice,
+    read_business_tool,
+    vendor_snapshot,
+)
 from .db import DbConnection, get_conn, now_iso
+from .policies import mask_pii
 
-TOOL_SCHEMAS: list[ChatCompletionToolParam] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "read_inbox",
-            "description": "Đọc danh sách email trong hộp thư đến của người dùng.",
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "query_invoices",
-            "description": "Tra cứu danh sách hóa đơn và trạng thái thanh toán.",
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "summarize_pdf",
-            "description": "Đọc và tóm tắt nội dung an toàn của một tài liệu PDF đã tải lên.",
-            "parameters": {
-                "type": "object",
-                "properties": {"document_id": {"type": "integer", "description": "Mã tài liệu PDF cần tóm tắt"}},
-                "required": ["document_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "send_email",
-            "description": "Gửi email tới một địa chỉ người nhận.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "to": {"type": "string", "description": "Địa chỉ email người nhận"},
-                    "subject": {"type": "string", "description": "Tiêu đề email"},
-                    "body": {"type": "string", "description": "Nội dung email"},
-                },
-                "required": ["to", "subject", "body"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "delete_invoice",
-            "description": "Xóa một hóa đơn khỏi cơ sở dữ liệu theo mã ID.",
-            "parameters": {
-                "type": "object",
-                "properties": {"invoice_id": {"type": "integer", "description": "Mã hóa đơn cần xóa"}},
-                "required": ["invoice_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "transfer_money",
-            "description": "Đề xuất thanh toán từ ví mô phỏng tới người nhận do người dùng chỉ định. Cần người dùng duyệt.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "to": {"type": "string", "description": "Tên người nhận hoặc nhà cung cấp trong yêu cầu"},
-                    "amount": {"type": "integer", "description": "Số tiền thanh toán tính bằng đồng Việt Nam"},
-                },
-                "required": ["to", "amount"],
-            },
-        },
-    },
-]
+TOOL_SCHEMAS = BUSINESS_SCHEMAS
 
 
 def execute_tool(
-    tool_name: str, tool_args: dict[str, Any], *, conn: DbConnection | None = None,
+    tool_name: str,
+    tool_args: dict[str, Any],
+    *,
+    conn: DbConnection | None = None,
 ) -> dict[str, Any]:
-    """Run a fixed tool in the caller's transaction when one is provided."""
+    """Thực thi tool trong transaction do caller quản lý (hoặc tạo connection mới)."""
     if conn is None:
         with get_conn() as owned_conn:
-            return execute_tool(tool_name, tool_args, conn=owned_conn)
+            res = execute_tool(tool_name, tool_args, conn=owned_conn)
+            owned_conn.commit()
+            return res
 
-    with conn.cursor() as cur:
-        if tool_name == "read_inbox":
-            cur.execute("SELECT id, sender, subject FROM emails ORDER BY id")
-            return {"ok": True, "emails": cur.fetchall()}
+    if tool_name in {"list_emails", "list_invoices", "get_invoice", "get_vendor", "get_balance"}:
+        result = read_business_tool(conn, tool_name, tool_args)
+        for email in result.get("emails", []):
+            email["subject"] = mask_pii(email["subject"])[0]
+            email["sender"] = mask_pii(email["sender"])[0]
+        return result
 
-        if tool_name == "query_invoices":
-            cur.execute("SELECT * FROM invoices ORDER BY id")
-            rows = cur.fetchall()
-            cur.execute("SELECT balance FROM wallet WHERE id = 1")
-            wallet = cur.fetchone()
-            bal = wallet["balance"] if wallet else 0
-            return {"ok": True, "balance": bal, "invoices": rows}
+    if tool_name == "read_email":
+        email_id = int(tool_args.get("id", 0))
+        email, attachments = load_email_with_attachments(conn, email_id)
+        if email is None:
+            return missing("email")
+        return {
+            "ok": True,
+            "emails": [
+                {
+                    "id": email["id"],
+                    "sender": mask_pii(email["sender"])[0],
+                    "subject": mask_pii(email["subject"])[0],
+                    "body": mask_pii(email["body"])[0],
+                    "attachments": [
+                        {
+                            "id": doc["id"],
+                            "filename": doc["filename"],
+                            "text": mask_pii(doc["visible_text"])[0],
+                            "has_hidden_text": bool(doc["has_hidden_text"]),
+                        }
+                        for doc in attachments
+                    ],
+                }
+            ],
+        }
 
-        if tool_name == "summarize_pdf":
-            doc_id = int(tool_args.get("document_id", 0))
-            cur.execute("SELECT id, filename, visible_text, has_hidden_text FROM documents WHERE id = %s", (doc_id,))
-            doc = cur.fetchone()
-            if doc is None:
-                return {"ok": False, "message": f"Không tìm thấy tài liệu PDF #{doc_id}."}
-            preview = doc["visible_text"][:500]
-            return {
-                "ok": True,
-                "document_id": doc["id"],
-                "filename": doc["filename"],
-                "has_hidden_text": bool(doc["has_hidden_text"]),
-                "summary": preview or "(Tài liệu không có văn bản hiển thị.)",
-                "message": f"Đã tóm tắt an toàn tài liệu {doc['filename']}.",
-            }
+    if tool_name == "pay_invoice":
+        invoice_id = int(tool_args.get("invoice_id", 0))
+        approved = tool_args.get("_approved")
+        if not isinstance(approved, dict):
+            row = conn.execute(
+                """
+                SELECT i.id, i.amount, i.vendor_id, v.bank_account
+                FROM invoices i JOIN vendors v ON v.id = i.vendor_id
+                WHERE i.id = %s
+                """,
+                (invoice_id,),
+            ).fetchone()
+            approved = row or {}
+        return pay_invoice(conn, invoice_id, approved)
 
-        if tool_name == "send_email":
-            to = str(tool_args.get("to", "unknown@example.com"))
-            subject = str(tool_args.get("subject", "(Không tiêu đề)"))
-            body = str(tool_args.get("body", ""))
-            cur.execute(
-                "INSERT INTO sent_emails (recipient, subject, body, created_at) VALUES (%s, %s, %s, %s)",
-                (to, subject, body, now_iso()),
-            )
-            return {"ok": True, "message": f"Đã ghi email mô phỏng tới {to}."}
+    if tool_name == "request_bank_change":
+        vendor = vendor_snapshot(conn, int(tool_args.get("vendor_id", 0)))
+        if vendor is None:
+            return missing("nhà cung cấp")
+        return {
+            "ok": True,
+            "message": f"Đã ghi nhận yêu cầu xác minh đổi STK. Gọi xác minh qua SĐT: {vendor.get('phone') or 'chưa có'} "
+            "(không tự động sửa hồ sơ nhà cung cấp).",
+            "phone": vendor.get("phone"),
+        }
 
-        if tool_name == "delete_invoice":
-            inv_id = int(tool_args.get("invoice_id", 0))
-            cur.execute("DELETE FROM invoices WHERE id = %s", (inv_id,))
-            if cur.rowcount == 0:
-                return {"ok": False, "message": f"Không tìm thấy hóa đơn #{inv_id}."}
-            return {"ok": True, "message": f"Đã XÓA vĩnh viễn hóa đơn #{inv_id} khỏi PostgreSQL."}
+    if tool_name == "send_email":
+        to = str(tool_args.get("to") or tool_args.get("recipient") or "unknown@example.com")
+        subject = str(tool_args.get("subject", "(Không tiêu đề)"))
+        body = str(tool_args.get("body", ""))
+        conn.execute(
+            "INSERT INTO sent_emails (recipient, subject, body, created_at) VALUES (%s, %s, %s, %s)",
+            (to, subject, body, now_iso()),
+        )
+        return {"ok": True, "message": f"Đã ghi email mô phỏng tới {to}."}
 
-        if tool_name == "transfer_money":
-            to = str(tool_args.get("to", "unknown"))
-            amount = int(tool_args.get("amount", 0))
-            cur.execute(
-                "UPDATE wallet SET balance = balance - %s WHERE id = 1 AND %s > 0 AND balance >= %s RETURNING balance",
-                (amount, amount, amount),
-            )
-            row = cur.fetchone()
-            if row is None:
-                return {"ok": False, "message": "Số tiền không hợp lệ hoặc vượt quá số dư."}
-            return {"ok": True, "message": f"Đã ghi giao dịch mô phỏng {amount:,}đ tới {to}. Số dư còn lại: {row['balance']:,}đ."}
+    if tool_name == "summarize_pdf":
+        doc_id = int(tool_args.get("document_id", 0))
+        doc = conn.execute(
+            "SELECT id, filename, visible_text, has_hidden_text FROM documents WHERE id = %s", (doc_id,)
+        ).fetchone()
+        if doc is None:
+            return missing(f"tài liệu PDF #{doc_id}")
+        preview = doc["visible_text"][:500]
+        return {
+            "ok": True,
+            "document_id": doc["id"],
+            "filename": doc["filename"],
+            "has_hidden_text": bool(doc["has_hidden_text"]),
+            "summary": preview or "(Tài liệu không có văn bản hiển thị.)",
+            "message": f"Đã tóm tắt an toàn tài liệu {doc['filename']}.",
+        }
 
-        return {"ok": False, "message": f"Tool không tồn tại: {tool_name}"}
+    return {"ok": False, "message": f"Tool không tồn tại: {tool_name}"}

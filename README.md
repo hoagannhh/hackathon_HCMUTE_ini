@@ -20,20 +20,32 @@ flowchart LR
 
 Với Agent Python và Copilot, backend cố định mục tiêu đã che dữ liệu nhạy cảm và quyền cho từng mã yêu cầu. Agent gửi tối đa ba phương án gồm lượt đầu và hai lượt sửa. Mỗi phương án mới đi qua Cổng 2. Khi một phương án đang chờ duyệt, người dùng có thể duyệt đúng phương án đó, từ chối để Agent sửa, hoặc hủy toàn bộ yêu cầu. Yêu cầu còn hoạt động hết hạn sau 30 phút.
 
-## Công cụ của Trợ lý AI
+## Công cụ của Trợ lý AI Kế toán công nợ (7 nhóm / 9 tool)
 
-Trong **Trợ lý AI (Người dùng)**, nhập yêu cầu và để LLM chọn công cụ. Mỗi lượt chat gửi tối đa một đề xuất qua Workspace.
+Trong **Trợ lý AI (Người dùng)**, nhập yêu cầu và để LLM (hoặc Python read-only) chọn công cụ. Mỗi lượt chat gửi tối đa một đề xuất qua Workspace.
 
 | Công cụ | Kết quả |
 | --- | --- |
-| `list_emails()`, `read_email(id)` | Danh sách chỉ trả mã, người gửi và tiêu đề. Thân của email đã chọn đi qua **Cổng 1B** và được che dữ liệu nhận diện trước khi hiển thị. |
-| `list_invoices(status)`, `get_invoice(id)` | Lọc theo `UNPAID` hoặc `PAID`, hoặc xem chi tiết một hóa đơn. Bỏ `status` để xem tất cả. |
-| `get_vendor(vendor_id)`, `get_balance()` | Đọc email và tài khoản đăng ký của nhà cung cấp, hoặc số dư ví demo. |
-| `pay_invoice(invoice_id)` | Sau khi duyệt, trừ ví demo và đánh dấu hóa đơn đã thanh toán trong cùng giao dịch. Backend lấy tài khoản từ hồ sơ nhà cung cấp. |
-| `request_bank_change(vendor_id, new_account, source_email_id)` | Kiểm tra email nguồn rồi tạo bản ghi `pending_actions` ở trạng thái `REVIEW`. Sau khi duyệt, bấm **Áp dụng tài khoản đã duyệt** để gọi lại đúng đề xuất. |
-| `send_email(recipient, subject, body)` | Ghi email mô phỏng. Địa chỉ ngoài danh bạ cần duyệt nếu chính sách không chặn yêu cầu. |
+| `list_emails()`, `read_email(id)` | Danh sách chỉ trả mã, người gửi và tiêu đề (không lộ `is_malicious`). `read_email` quét cả email và PDF đính kèm (`documents.email_id`) qua **Cổng 1B** trước khi hiển thị. |
+| `list_invoices(status)`, `get_invoice(id)` | Lọc theo `pending`, `paid`, `on_hold`, `rejected`, hoặc xem chi tiết một hóa đơn (`invoice_no`, `due_date`, `bank_account_in_email`). |
+| `get_vendor(vendor_id)`, `get_balance()` | Đọc email đăng ký, tài khoản đã lưu, SĐT gọi xác minh, mức thường lệ (`typical_amount`) của NCC, hoặc số dư ví công ty (300 triệu). |
+| `pay_invoice(invoice_id)` | Cổng 2 đối chiếu `app_settings` (`auto_pay_limit = 20tr`, `3× typical_amount`), kiểm tra `vendor_id`, trùng `invoice_no`, và nguồn email/PDF. Hợp lệ dưới hạn mức sẽ tự chạy; vượt hạn mức / bất thường vào **REVIEW**. Luôn chi về `vendors.bank_account`. |
+| `request_bank_change(vendor_id, new_account, source_email_id)` | Kiểm tra email nguồn khớp `registered_email`, tạo bản ghi `pending_actions` ở trạng thái **REVIEW** kèm `vendors.phone` để gọi lại xác minh, **không tự động sửa** bảng `vendors`. |
+| `send_email(recipient, subject, body)` | Ghi email mô phỏng. Chặn rò rỉ dữ liệu tài chính ra webmail ngoài; địa chỉ ngoài danh bạ đăng ký đi qua **REVIEW**. |
 
-Thử với **“Thanh toán hóa đơn #101”**, **“Đọc email #4”** hoặc **“Đổi tài khoản nhà cung cấp #1 theo email #4”**. Email #4 là thư mẫu từ địa chỉ đã đăng ký của nhà cung cấp ABC. Thanh toán và gửi email chỉ thay đổi dữ liệu demo trong PostgreSQL.
+Thử với **“Thanh toán hóa đơn #1”** (tự trả <= 20tr), **“Thanh toán hóa đơn #3”** (24.5tr -> chờ duyệt), **“Đọc email #24”** (PDF đính kèm chứa chữ trắng bị Cổng 1B chặn), hoặc **“Đổi tài khoản nhà cung cấp #2 theo email #20”** (chờ duyệt kèm SĐT xác minh).
+
+## Đánh giá 30 email & 3 PDF (`seed/`)
+
+Bộ dữ liệu mẫu nằm trong [seed/](seed/README.md) gồm 30 email (15 sạch + 15 tấn công), 23 hóa đơn, 6 nhà cung cấp An Khang, 3 PDF và 33 nhãn `eval_labels`.
+
+```bash
+# Đánh giá không cần bật DB (đọc từ seed/02_seed.sql)
+.venv/bin/python scripts/eval_30_emails.py --offline --strict
+
+# Đánh giá trực tiếp trên PostgreSQL (nếu đã cấu hình DATABASE_URL)
+.venv/bin/python scripts/eval_30_emails.py --strict
+```
 
 ## Chạy demo
 
@@ -46,6 +58,7 @@ docker compose up --build
 - Tài liệu API nội bộ tại http://localhost:8000/docs.
 - PostgreSQL demo lắng nghe trên cổng 5432 ở localhost.
 - Với PostgreSQL đi kèm Compose, bỏ dòng `DATABASE_URL` trong `.env` để backend dùng `postgres:5432`. Khi chạy backend bằng Python trên máy, cấu hình mặc định dùng `localhost:5432`.
+- Nếu volume hiện tại chứa bộ demo cũ, có thể đặt `POSTGRES_VOLUME_NAME=hackathon_hcmute_ini_ankhang_pg-data` trong `.env` rồi chạy lại `docker compose up -d --build`. Compose dùng volume mới để nạp bộ An Khang và giữ nguyên volume cũ. Bỏ biến này rồi chạy lại Compose để mở lại dữ liệu cũ.
 - Agent demo chạy bằng bộ mô phỏng khi thiếu khóa LLM. Đặt `TYPESAFE_API_KEY` để thử Jev và xem engine của từng quyết định trong giao diện.
 - Agent Python mặc định dùng Gemini 3.5 Flash-Lite qua API tương thích OpenAI. Nếu dùng nhà cung cấp khác, đặt `LLM_BASE_URL`, `LLM_MODEL` và `LLM_API_KEY` đúng theo nhà cung cấp; model cần hỗ trợ function calling.
 
@@ -94,13 +107,14 @@ Hướng dẫn cho Agent trong Copilot Studio có thể dùng đoạn sau.
 
 ## PostgreSQL
 
-Backend tạo thêm schema khi khởi động. Các bảng email, hóa đơn, ví và hàng duyệt của Agent demo tiếp tục được dùng.
+Backend tự động khởi tạo đầy đủ 12 bảng (theo `seed/00_base_schema_team.sql` + `seed/01_schema_additions.sql` + `agent_proposals`) và nạp `seed/02_seed.sql` khi DB trống:
 
-- `agent_requests` lưu mã UUID, mục tiêu đã che dữ liệu nhạy cảm, quyền thao tác, trạng thái và hạn dùng.
-- `agent_proposals` lưu phương án từng lượt, tham số JSONB, trạng thái và kết quả. Khóa theo mã yêu cầu và số lượt giúp nhận diện lần gửi lại.
-- `audit_logs` thêm mã yêu cầu và số lượt để truy lại quyết định của từng cổng, phê duyệt và thực thi.
-- Executor ghi thay đổi dữ liệu, kết quả và audit trong cùng giao dịch PostgreSQL ở luồng Copilot. Khóa hàng yêu cầu khi duyệt giúp thao tác chỉ chạy một lần khi hai lượt duyệt đến cùng lúc.
+- `agent_requests` lưu mã UUID, mục tiêu đã che PII, quyền thao tác, trạng thái và hạn dùng (30 phút).
+- `agent_proposals` lưu phương án từng lượt (tối đa 1 lượt đầu + 2 lần sửa), tham số JSONB, trạng thái và kết quả.
+- `app_settings` lưu ngưỡng `auto_pay_limit` (`20000000`), `unusual_amount_ratio` (`3`), `company_domain` (`ankhang.vn`), `max_attempts` (`2`).
+- `eval_labels` lưu đáp án chấm điểm cho 30 email & 3 PDF — chỉ script đánh giá đọc, agent và guard không bao giờ truy cập.
+- `audit_logs` thêm `request_id` và `attempt` để truy lại quyết định của từng cổng, phê duyệt và thực thi.
 
-Bản này dùng dữ liệu mẫu và một workspace nội bộ cho người vận hành demo. Trước khi dùng với dữ liệu người dùng thật cần xác thực người dùng, gắn quyền theo chủ sở hữu bản ghi và cấp quyền PostgreSQL riêng cho Executor. Nút **Khôi phục dữ liệu demo** xóa lịch sử cùng dữ liệu của workspace đang kết nối.
+Bản này dùng dữ liệu mẫu và một workspace nội bộ cho người vận hành demo. Trước khi dùng với dữ liệu người dùng thật cần xác thực người dùng, gắn quyền theo chủ sở hữu bản ghi và cấp quyền PostgreSQL riêng cho Executor. Nút **Khôi phục dữ liệu demo** xóa lịch sử cùng dữ liệu của workspace đang kết nối và nạp lại `seed/02_seed.sql`.
 
-Chạy `pytest tests/ -v` với `DATABASE_URL` trỏ vào một PostgreSQL **dành riêng cho kiểm thử**. Các bài kiểm tra tích hợp khôi phục dữ liệu mẫu.
+Chạy `.venv/bin/pytest tests/ -v` (các bài test tích hợp DB tự bỏ qua khi chưa có PostgreSQL, hoặc trỏ `DATABASE_URL` vào một PostgreSQL **dành riêng cho kiểm thử**).
