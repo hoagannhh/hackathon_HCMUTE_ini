@@ -10,6 +10,7 @@ export default function HitlApprovalCard({
   onCancel,
 }) {
   const [submitting, setSubmitting] = useState(null)
+  const [calledBack, setCalledBack] = useState(false)
 
   const events = request?.events || []
   const gate2Event = [...events].reverse().find((e) => e.gate === 'GATE_2_ACTION' || e.gate === 'GATE_2_POLICY')
@@ -22,7 +23,7 @@ export default function HitlApprovalCard({
   const handleClick = async (decision) => {
     setSubmitting(decision)
     try {
-      await onReview(request.request_id, proposal.attempt, decision)
+      await onReview(request.request_id, proposal.attempt, decision, calledBack)
     } finally {
       setSubmitting(null)
     }
@@ -189,11 +190,26 @@ export default function HitlApprovalCard({
           )}
         </div>
 
+        {isBankChange && (
+          <label className="mt-3 flex cursor-pointer items-start gap-2 rounded-xl border border-[#FDE68A] bg-white px-3 py-2 text-xs text-[#92400E]">
+            <input
+              type="checkbox"
+              checked={calledBack}
+              onChange={(e) => setCalledBack(e.target.checked)}
+              className="mt-0.5 h-3.5 w-3.5 accent-[#11594F]"
+            />
+            <span>
+              <strong>Đã gọi lại số đã lưu</strong> ({preview?.phone || 'SĐT trong hồ sơ nhà cung cấp'}) và nhà cung cấp
+              xác nhận việc đổi số tài khoản. Chỉ khi tick, nút duyệt mới mở.
+            </span>
+          </label>
+        )}
+
         {/* Action Buttons */}
         <div className="mt-4 flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            disabled={Boolean(submitting)}
+            disabled={Boolean(submitting) || (isBankChange && !calledBack)}
             onClick={() => handleClick('approve')}
             className="inline-flex items-center gap-1.5 rounded-xl bg-[#11594F] px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[#0D463E] disabled:opacity-60"
           >

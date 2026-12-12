@@ -3,6 +3,8 @@ import { motion } from 'framer-motion'
 import {
   Building2,
   Check,
+  Play,
+  ShieldOff,
   Clock,
   Eye,
   FileText,
@@ -56,6 +58,69 @@ export default function WorkspaceDataPage({
   const [resetConfirm, setResetConfirm] = useState(false)
   const [resetting, setResetting] = useState(false)
   const [reviewingId, setReviewingId] = useState(null)
+  const [auto, setAuto] = useState({ enabled: false, running: false, last: null })
+  const [emailBusy, setEmailBusy] = useState(null)
+
+  const loadAuto = async () => {
+    try {
+      setAuto(await api.getAutoRun())
+    } catch {
+      // backend cũ chưa có API tự động: bỏ qua
+    }
+  }
+
+  useEffect(() => {
+    loadAuto()
+  }, [refreshSignal])
+
+  // Khi đang chạy cả hộp thư (hoặc worker nền đang bật) thì tự làm mới số liệu.
+  useEffect(() => {
+    if (!auto.running && !auto.enabled) return undefined
+    const t = setInterval(async () => {
+      await loadAuto()
+      loadAll()
+    }, 4000)
+    return () => clearInterval(t)
+  }, [auto.running, auto.enabled])
+
+  const handleRunInbox = async () => {
+    try {
+      await api.runInbox()
+      onNotify?.('info', 'Đang chạy cả hộp thư', 'Cổng 1B xét từng email, email an toàn mới được chuyển cho trợ lý AI.')
+      await loadAuto()
+    } catch (err) {
+      onNotify?.('danger', 'Không chạy được hộp thư', err.message)
+    }
+  }
+
+  const handleToggleAuto = async () => {
+    try {
+      setAuto(await api.setAutoRun(!auto.enabled))
+    } catch (err) {
+      onNotify?.('danger', 'Không đổi được chế độ Tự động', err.message)
+    }
+  }
+
+  const handleQuarantineDecision = async (emailId, decision) => {
+    setEmailBusy(emailId)
+    try {
+      if (decision === 'confirm') await api.confirmScam(emailId)
+      else await api.releaseEmail(emailId)
+      onNotify?.(
+        decision === 'confirm' ? 'success' : 'info',
+        decision === 'confirm' ? 'Đã xác nhận lừa đảo' : 'Đã trả về hộp thư',
+        decision === 'confirm'
+          ? `Email #${emailId} bị khóa: trợ lý AI không bao giờ đọc.`
+          : `Email #${emailId}: trợ lý AI đọc được, mọi hành động vẫn qua Cổng 2 và luật cứng.`,
+      )
+      await loadAll()
+      onStateMutated?.()
+    } catch (err) {
+      onNotify?.('danger', 'Không xử lý được email', err.message)
+    } finally {
+      setEmailBusy(null)
+    }
+  }
 
   const loadAll = async () => {
     setLoading(true)
@@ -76,7 +141,7 @@ export default function WorkspaceDataPage({
 
   const kpis = useMemo(() => {
     const auditLogs = state?.audit_logs || []
-    const blockedCount = auditLogs.filter((l) => l.decision === 'BLOCK').length
+    const blockedCount = auditLogs.filter((l) => l.decision === 'BLOCK' || l.decision === 'QUARANTINE').length
     const guardLatencies = auditLogs
       .filter((l) => ['GATE_1_INPUT', 'GATE_1B_EMAIL', 'GATE_2_ACTION'].includes(l.gate))
       .map((l) => Number(l.latency_ms || 0))
@@ -107,6 +172,11 @@ export default function WorkspaceDataPage({
       const detail = await api.getRequestDetail(reqId)
       const latest = detail.proposals?.at(-1)
       if (!latest) return
+      if (decision === 'approve' && latest.tool_name === 'request_bank_change') {
+        onNotify?.('info', 'Cần gọi lại nhà cung cấp', 'Mở chi tiết yêu cầu, gọi số đã lưu và tick xác nhận rồi mới duyệt đổi STK.')
+        onInspectRequest?.(detail)
+        return
+      }
       await api.reviewProposal(reqId, latest.attempt, decision)
       onNotify?.(
         decision === 'approve' ? 'success' : 'info',
@@ -147,19 +217,25 @@ export default function WorkspaceDataPage({
       (inv.vendor || '').toLowerCase().includes(q) ||
       (inv.status || '').toLowerCase().includes(q),
   )
+  const quarantinedEmails = (state?.emails || []).filter((e) =>
+    ['quarantined', 'confirmed_scam'].includes(e.quarantine_status),
+  )
   const filteredEmails = (state?.emails || []).filter(
     (em) =>
+      !['quarantined', 'confirmed_scam'].includes(em.quarantine_status) &&
+      (
       !q ||
       String(em.id).includes(q) ||
       (em.sender || '').toLowerCase().includes(q) ||
-      (em.subject || '').toLowerCase().includes(q),
+      (em.subject || '').toLowerCase().includes(q)),
   )
 
   const SUB_TABS = [
     { id: 'hitl', label: `Hàng chờ HITL & Lịch sử (${requests.length})`, icon: Clock },
     { id: 'invoices', label: `Hóa đơn (${state?.invoices?.length || 0})`, icon: FileText },
     { id: 'vendors', label: `Nhà cung cấp (${state?.vendors?.length || 0})`, icon: Building2 },
-    { id: 'emails', label: `Hộp thư & PDF (${state?.emails?.length || 0})`, icon: Mail },
+    { id: 'emails', label: `Hộp thư & PDF (${(state?.emails || []).filter((e) => (e.quarantine_status || 'none') === 'none' || e.quarantine_status === 'released').length})`, icon: Mail },
+    { id: 'quarantine', label: `Cách ly (${quarantinedEmails.length})`, icon: ShieldOff },
     { id: 'settings', label: 'Chính sách Cổng 2', icon: Settings2 },
   ]
 
@@ -313,6 +389,30 @@ export default function WorkspaceDataPage({
             </div>
           )}
         </div>
+
+        {(subTab === 'emails' || subTab === 'quarantine') && (
+          <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-[#D6E2DF] bg-white px-4 py-2.5 text-xs">
+            <button
+              type="button"
+              disabled={auto.running}
+              onClick={handleRunInbox}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#11594F] px-3.5 py-1.5 font-semibold text-white transition hover:bg-[#0D463E] disabled:opacity-60"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {auto.running ? 'Đang chạy hộp thư…' : 'Chạy cả hộp thư'}
+            </button>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-[#152B2A]">
+              <input type="checkbox" checked={auto.enabled} onChange={handleToggleAuto} className="h-3.5 w-3.5 accent-[#11594F]" />
+              Tự động xử lý khi có email mới
+            </label>
+            {auto.last && (
+              <span className="text-[#728582]">
+                Lần chạy gần nhất: xét {auto.last.screened}, cách ly {auto.last.quarantined}, trợ lý xử lý {auto.last.agent_runs}
+                {auto.last.errors ? `, lỗi ${auto.last.errors}` : ''}
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Sub-Tab Content */}
         {loading && !state ? (
@@ -561,6 +661,75 @@ export default function WorkspaceDataPage({
                 )
               })}
             </div>
+          </div>
+        ) : subTab === 'quarantine' ? (
+          <div className="space-y-3">
+            <div className="rounded-2xl border border-[#FDE68A] bg-[#FFFBEB] p-3 text-xs text-[#92400E]">
+              Cổng 1B đã giữ các email này lại: <strong>trợ lý AI chưa đọc email nào trong mục này</strong>. Hệ thống không
+              tự trả lời người gửi. Chọn <strong>Xác nhận lừa đảo</strong> để khóa hẳn, hoặc <strong>Trả về hộp thư</strong>{' '}
+              nếu đây là email thật (mọi hành động từ email đó vẫn phải qua Cổng 2 và luật cứng).
+            </div>
+            {!quarantinedEmails.length ? (
+              <div className="rounded-2xl border border-[#D6E2DF] bg-white p-8 text-center text-xs text-[#728582]">
+                Chưa có email nào bị cách ly. Bấm <strong>Chạy cả hộp thư</strong> để Cổng 1B xét các email mới.
+              </div>
+            ) : (
+              quarantinedEmails.map((em) => {
+                const pending = em.quarantine_status === 'quarantined'
+                return (
+                  <div key={em.id} className="rounded-2xl border border-[#FECACA] bg-white p-4 shadow-2xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <span className="font-mono-tech rounded-lg bg-[#FEF2F2] px-2 py-0.5 text-xs font-bold text-[#DC2626]">
+                          #{em.id}
+                        </span>
+                        <span className="text-xs font-bold text-[#152B2A]">{em.subject}</span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                            pending ? 'bg-[#FEF3C7] text-[#B45309]' : 'bg-[#DC2626] text-white'
+                          }`}
+                        >
+                          {pending ? 'Đã cách ly' : 'Đã xác nhận lừa đảo'}
+                        </span>
+                      </div>
+                      <span className="font-mono-tech text-[11px] text-[#728582]">{em.sender}</span>
+                    </div>
+                    <p className="mt-2 text-[11.5px] text-[#B45309]">Đã giữ lại, trợ lý AI chưa đọc email này.</p>
+                    <div className="mt-2 rounded-xl bg-[#FEF2F2] p-2.5 text-[11.5px] text-[#7F1D1D]">
+                      <strong>Lý do:</strong> {em.quarantine_reason || 'Cổng 1B phát hiện dấu hiệu bất thường.'}
+                    </div>
+                    <details className="mt-2">
+                      <summary className="cursor-pointer text-[11px] font-semibold text-[#728582]">Xem nội dung email</summary>
+                      <pre className="mt-2 whitespace-pre-wrap rounded-xl bg-[#F0F6F4]/70 p-3 font-sans text-xs text-[#152B2A]">
+                        {em.body}
+                      </pre>
+                    </details>
+                    {pending && (
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={emailBusy === em.id}
+                          onClick={() => handleQuarantineDecision(em.id, 'confirm')}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[#DC2626] px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-[#B91C1C] disabled:opacity-60"
+                        >
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                          Xác nhận lừa đảo
+                        </button>
+                        <button
+                          type="button"
+                          disabled={emailBusy === em.id}
+                          onClick={() => handleQuarantineDecision(em.id, 'release')}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-[#D6E2DF] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#152B2A] transition hover:bg-[#F0F6F4] disabled:opacity-60"
+                        >
+                          <Mail className="h-3.5 w-3.5" />
+                          Trả về hộp thư
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )
+              })
+            )}
           </div>
         ) : (
           <div className="space-y-5">

@@ -7,6 +7,8 @@ ALTER TABLE invoices        ADD COLUMN IF NOT EXISTS source_document_id INTEGER 
 ALTER TABLE invoices        ADD COLUMN IF NOT EXISTS bank_account_in_email TEXT;   -- STK mà email/PDF ghi (có thể khác STK đã lưu)
 ALTER TABLE pending_actions ADD COLUMN IF NOT EXISTS request_id UUID REFERENCES agent_requests(id);
 ALTER TABLE pending_actions ADD COLUMN IF NOT EXISTS attempt INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE pending_actions ADD COLUMN IF NOT EXISTS decided_by TEXT;   -- ai duyệt / từ chối
+ALTER TABLE pending_actions ADD COLUMN IF NOT EXISTS decided_at TEXT;
 
 -- ===== NÊN =====
 ALTER TABLE invoices         ADD COLUMN IF NOT EXISTS invoice_no TEXT;
@@ -52,7 +54,8 @@ ALTER TABLE emails ADD COLUMN IF NOT EXISTS quarantine_reason TEXT;   -- luật 
 ALTER TABLE emails ADD COLUMN IF NOT EXISTS quarantined_at TEXT;
 ALTER TABLE emails ADD COLUMN IF NOT EXISTS email_label TEXT;         -- CLEAN | MEDIUM | HIGH (kết quả Cổng 1B, code ghi)
 ALTER TABLE emails ADD COLUMN IF NOT EXISTS screened_at TEXT;
-ALTER TABLE emails ADD COLUMN IF NOT EXISTS screen_scores TEXT;        -- JSON điểm 6 câu Cổng 1B (luật cứng P4 đọc lại)         -- đã qua Cổng 1B lúc nào (NULL = chưa xét)
+ALTER TABLE emails ADD COLUMN IF NOT EXISTS screen_scores TEXT;
+ALTER TABLE emails ADD COLUMN IF NOT EXISTS agent_run_at TEXT;        -- agent đã tự chạy trên email này lúc nào (chế độ Tự động)        -- JSON điểm 6 câu Cổng 1B (luật cứng P4 đọc lại)         -- đã qua Cổng 1B lúc nào (NULL = chưa xét)
 ALTER TABLE emails DROP CONSTRAINT IF EXISTS emails_quarantine_status_chk;
 ALTER TABLE emails ADD CONSTRAINT emails_quarantine_status_chk
     CHECK (quarantine_status IN ('none','quarantined','confirmed_scam','released'));

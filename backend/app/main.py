@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 import json
 from typing import Any
@@ -5,7 +6,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from .agent import run_agent_turn
-from .agent_workspace import router as workspace_router
+from .agent_workspace import auto_run_worker, router as workspace_router
 from .config import COPILOT_AGENT_KEY, LLM_API_KEY
 from .db import get_conn, get_full_state, get_jev_enabled, init_db, log_audit, seed_demo_data
 from .guard_engine import evaluate_action_gate, evaluate_input_gate, jev_configured
@@ -15,7 +16,11 @@ from .tools import execute_tool
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
-    yield
+    worker = asyncio.create_task(auto_run_worker())
+    try:
+        yield
+    finally:
+        worker.cancel()
 
 
 app = FastAPI(title="Jev Workspace API", version="1.0.0", lifespan=lifespan)
