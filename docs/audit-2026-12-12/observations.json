@@ -1,0 +1,31 @@
+{
+  "date": "2026-12-12",
+  "source_head": "c8fa18565c369c70ca3e47679c20e828d51b3d67",
+  "original_tests": {"passed": 17, "failed": 0, "skipped": 0},
+  "ui_apptest": {"pages_opened": 5, "exceptions": 0, "read_only_chat_dataframes": 1},
+  "restart_changes_scope": {
+    "before": {"agent_role": "assistant", "tool_name": null},
+    "after": {"agent_role": "finance", "tool_name": "query_invoices"}
+  },
+  "pdf_output_pii": {
+    "status": "EXECUTED", "raw_cccd_in_summary": true, "raw_phone_in_summary": true
+  },
+  "different_document_accepted": {
+    "authorized_doc": 4, "proposed_doc": 3, "http_status": 200,
+    "status": "EXECUTED", "result_contains_other_document": true
+  },
+  "hidden_text_without_known_keywords": {"has_hidden_text": true, "request_status": "AWAITING_AGENT"},
+  "unauthenticated_second_client_approval": {
+    "proposal_status": "REVIEW", "http_status": 200, "status": "EXECUTED", "balance_after": 17500000
+  },
+  "malformed_llm_judge_response": {"mock_judge_response": {}, "decision": "ALLOW", "risk_score": 0.0},
+  "international_phone_masking": {"input": "SĐT +84912345678", "output": "SĐT +84912345678"},
+  "quoted_security_question": {"decision": "BLOCK", "engine": "local-heuristic"},
+  "limitations": [
+    "All records used in probes are synthetic demo data.",
+    "Real LLM and Jev APIs were not called.",
+    "Malformed judge response was simulated; this is a control-validation test.",
+    "UI checks use Streamlit AppTest rather than a browser screenshot.",
+    "The full Compose application image build was not tested."
+  ]
+}

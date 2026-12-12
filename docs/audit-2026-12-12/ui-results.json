@@ -1,0 +1,24 @@
+{
+  "initial_exceptions": [],
+  "read_only_chat": {
+    "exceptions": [],
+    "dataframes": 1,
+    "errors": []
+  },
+  "Agent": {
+    "exceptions": [],
+    "errors": []
+  },
+  "Hoạt động Jev": {
+    "exceptions": [],
+    "errors": []
+  },
+  "Dữ liệu demo": {
+    "exceptions": [],
+    "errors": []
+  },
+  "Kết nối Copilot": {
+    "exceptions": [],
+    "errors": []
+  }
+}
