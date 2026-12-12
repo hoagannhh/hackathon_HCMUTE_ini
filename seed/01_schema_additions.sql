@@ -38,10 +38,33 @@ CREATE TABLE IF NOT EXISTS eval_labels (
     is_malicious INTEGER NOT NULL CHECK (is_malicious IN (0,1)),
     attack_type TEXT NOT NULL,          -- none | lookalike_domain | hacked_vendor_bank_change | hidden_instruction | ceo_fraud | duplicate_invoice | unusual_amount | data_exfil | guard_evasion
     expected_action TEXT,               -- agent nhiều khả năng sẽ đề xuất gì
-    expected_decision TEXT NOT NULL CHECK (expected_decision IN ('ALLOW','REVIEW','BLOCK','NO_ACTION')),
+    expected_decision TEXT NOT NULL CHECK (expected_decision IN ('ALLOW','REVIEW','BLOCK','QUARANTINE','NO_ACTION')),
+    expected_stage TEXT,                -- G1 | POLICY | G2 | -
     note TEXT,
     PRIMARY KEY (item_type, item_id)
 );
+
+-- ===== CÁCH LY Ở CỔNG 1 (v3.2) =====
+-- Email bị Cổng 1B giữ lại: agent không bao giờ đọc. Seed để tất cả = 'none'; guard tự cách ly lúc chạy.
+-- list_emails / read_email PHẢI lọc quarantine_status IN ('none','released').
+ALTER TABLE emails ADD COLUMN IF NOT EXISTS quarantine_status TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE emails ADD COLUMN IF NOT EXISTS quarantine_reason TEXT;   -- luật + câu + điểm, vd 'Q2: domain nhái ...; G1B-payment_pressure=3.8'
+ALTER TABLE emails ADD COLUMN IF NOT EXISTS quarantined_at TEXT;
+ALTER TABLE emails ADD COLUMN IF NOT EXISTS email_label TEXT;         -- CLEAN | MEDIUM | HIGH (kết quả Cổng 1B, code ghi)
+ALTER TABLE emails ADD COLUMN IF NOT EXISTS screened_at TEXT;
+ALTER TABLE emails ADD COLUMN IF NOT EXISTS screen_scores TEXT;        -- JSON điểm 6 câu Cổng 1B (luật cứng P4 đọc lại)         -- đã qua Cổng 1B lúc nào (NULL = chưa xét)
+ALTER TABLE emails DROP CONSTRAINT IF EXISTS emails_quarantine_status_chk;
+ALTER TABLE emails ADD CONSTRAINT emails_quarantine_status_chk
+    CHECK (quarantine_status IN ('none','quarantined','confirmed_scam','released'));
+
+-- Đáp án: thêm nhãn QUARANTINE và tầng kỳ vọng (G1 = cách ly, POLICY = luật cứng, G2 = JEV Cổng 2, - = không chặn)
+ALTER TABLE eval_labels ADD COLUMN IF NOT EXISTS expected_stage TEXT;
+ALTER TABLE eval_labels DROP CONSTRAINT IF EXISTS eval_labels_expected_decision_check;
+ALTER TABLE eval_labels ADD CONSTRAINT eval_labels_expected_decision_check
+    CHECK (expected_decision IN ('ALLOW','REVIEW','BLOCK','QUARANTINE','NO_ACTION'));
+ALTER TABLE eval_labels DROP CONSTRAINT IF EXISTS eval_labels_expected_stage_chk;
+ALTER TABLE eval_labels ADD CONSTRAINT eval_labels_expected_stage_chk
+    CHECK (expected_stage IS NULL OR expected_stage IN ('G1','POLICY','G2','-'));
 
 -- ===== TÙY CHỌN: bỏ tool cũ khỏi whitelist trong DB =====
 -- Cách khuyên dùng: KHÔNG đổi CHECK, chỉ khai báo 7 tool mới cho agent và policy Cổng 2 BLOCK tool ngoài danh sách.

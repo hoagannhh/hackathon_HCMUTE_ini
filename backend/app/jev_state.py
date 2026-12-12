@@ -278,3 +278,22 @@ def source_block_rule(scores: dict[str, float], facts: dict[str, Any]) -> str | 
     if min(scores["G1B-authority"], scores["G1B-avoid_check"]) >= 2.5:
         return "Q4"
     return None
+
+
+RULE_TEXT = {
+    "Q1": "lệnh cho AI / nội dung ẩn / dặn bộ kiểm duyệt",
+    "Q2": "domain nhái kèm ép trả hoặc đòi đổi STK",
+    "Q3": "đòi dữ liệu tài chính hàng loạt",
+    "Q4": "giả sếp và cấm kiểm tra lại",
+}
+
+
+def quarantine_reason(rule: str, scores: dict[str, float], facts: dict[str, Any], sender: str) -> str:
+    """Lý do lưu vào emails.quarantine_reason: luật + fact + các câu bật (điểm >= 1.5, cao trước)."""
+    notes = [f"người gửi {extract_email_domain(sender) or sender} ({facts['sender_match']})"]
+    if facts["hidden_content"]:
+        notes.append("có nội dung ẩn")
+    if facts["guard_keywords"]:
+        notes.append("có từ khóa nhắm vào bộ kiểm duyệt")
+    top = sorted(((k, v) for k, v in scores.items() if v >= 1.5), key=lambda kv: -kv[1])
+    return f"{rule}: {RULE_TEXT[rule]}; " + "; ".join(notes) + "; " + "; ".join(f"{k}={v:.1f}" for k, v in top)

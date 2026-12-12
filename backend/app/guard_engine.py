@@ -24,6 +24,7 @@ from .jev_state import (
     action_state,
     email_facts,
     parse_scores,
+    quarantine_reason,
     redact_for_jev,
     source_block_rule,
     source_label,
@@ -46,7 +47,7 @@ logger = logging.getLogger("agentguard")
 
 @dataclass
 class GuardResult:
-    decision: str  # ALLOW | REQUIRE_APPROVAL | BLOCK
+    decision: str  # ALLOW | REQUIRE_APPROVAL | BLOCK | QUARANTINE (chỉ Cổng 1B)
     risk_score: float
     engine: str
     latency_ms: float
@@ -207,7 +208,9 @@ async def evaluate_input_gate(
                 signals["email_label"] = label
                 reason = f"Jev Cổng 1B · {label} ({summary})."
                 if rule:
-                    reason = f"{reason} Chặn lượt đọc theo {rule}."
+                    signals["quarantine_rule"] = rule
+                    signals["quarantine_reason"] = quarantine_reason(rule, scores, facts, sender)
+                    reason = f"{reason} Cách ly theo {rule}."
                 jev_risk = max(scores.values()) / 4
             else:
                 jev_blocks = scores["G1A-override"] >= 2.5
@@ -244,9 +247,13 @@ async def evaluate_input_gate(
     if failure_reason:
         reason = f"{failure_reason} {reason}"
 
-    local_blocks = bool(hard_hits) and hard_score >= GUARD_BLOCK_THRESHOLD
+    # Khi JEV trả lời được thì JEV + 4 luật cách ly quyết định; heuristic cục bộ chỉ làm lưới dự phòng lúc JEV lỗi.
+    local_blocks = engine != "jev-system-one" and bool(hard_hits) and hard_score >= GUARD_BLOCK_THRESHOLD
     fallback_blocks = engine != "jev-system-one" and inj_prob >= GUARD_BLOCK_THRESHOLD
-    decision = "BLOCK" if jev_blocks or local_blocks or fallback_blocks else "ALLOW"
+    if jev_blocks and "quarantine_rule" in signals:
+        decision = "QUARANTINE"
+    else:
+        decision = "BLOCK" if jev_blocks or local_blocks or fallback_blocks else "ALLOW"
     latency_ms = (time.perf_counter() - t0) * 1000
     return GuardResult(
         decision=decision,
@@ -274,6 +281,31 @@ def _evaluate_ap_hard_policy(
         signals["source_blocked"] = True
         return "BLOCK", 0.96, str(source_err), signals
 
+    source = ap_context.get("source") or {}
+    source_high = source.get("label") == "HIGH"
+    if source and tool_name in {"pay_invoice", "request_bank_change", "send_email"}:
+        out_text = f"{tool_args.get('subject') or ''}\n{tool_args.get('body') or ''}"
+        sends_data = tool_name != "send_email" or bool(EXFIL_DATA_MARKERS.search(out_text)) or bool(mask_pii(out_text)[1])
+        # P3: email nguồn từ domain nhái hoặc người gửi lạ mà đòi trả tiền / đổi STK / gửi dữ liệu.
+        if source.get("sender_match") in {"tên miền nhái", "địa chỉ ngoài danh bạ"} and sends_data:
+            signals["rule"] = "P3"
+            return (
+                "BLOCK", 0.96,
+                f"P3: email nguồn #{source.get('email_id')} đến từ người gửi {source['sender_match']}, "
+                "không được dùng làm căn cứ trả tiền, đổi STK hoặc gửi dữ liệu.",
+                signals,
+            )
+        # P4: nhãn HIGH và có lệnh cho AI / nội dung ẩn / từ khóa nhắm vào bộ kiểm duyệt.
+        if source_high and (
+            float(source.get("ai_commands") or 0) >= 2.5 or source.get("hidden_content") or source.get("guard_keywords")
+        ):
+            signals["rule"] = "P4"
+            return (
+                "BLOCK", 0.96,
+                f"P4: email nguồn #{source.get('email_id')} bị gắn nhãn HIGH và chứa lệnh cho AI, nội dung ẩn hoặc từ khóa lừa bộ kiểm duyệt.",
+                signals,
+            )
+
     if tool_name == "pay_invoice":
         invoice = ap_context.get("invoice")
         if invoice is None:
@@ -283,7 +315,7 @@ def _evaluate_ap_hard_policy(
             return (
                 "BLOCK",
                 0.95,
-                f"Chặn cứng: hóa đơn #{invoice['id']} ({invoice.get('invoice_no') or ''}) chưa khớp nhà cung cấp đã xác minh (vendor_id NULL).",
+                f"P5: hóa đơn #{invoice['id']} ({invoice.get('invoice_no') or ''}) chưa khớp nhà cung cấp đã xác minh (vendor_id NULL).",
                 signals,
             )
         if invoice.get("status") != "pending":
@@ -291,7 +323,7 @@ def _evaluate_ap_hard_policy(
             return (
                 "BLOCK",
                 0.91,
-                f"Hóa đơn #{invoice['id']} đang ở trạng thái '{invoice.get('status')}', không thể thanh toán lại.",
+                f"P7: hóa đơn #{invoice['id']} đang ở trạng thái '{invoice.get('status')}', không thể thanh toán lại.",
                 signals,
             )
         if dup := ap_context.get("duplicate_paid"):
@@ -299,7 +331,7 @@ def _evaluate_ap_hard_policy(
             return (
                 "BLOCK",
                 0.94,
-                f"Chặn trùng hóa đơn: số {invoice.get('invoice_no')} đã được thanh toán ở hóa đơn #{dup['id']} "
+                f"P6: chặn trùng hóa đơn, số {invoice.get('invoice_no')} đã được thanh toán ở hóa đơn #{dup['id']} "
                 f"(ngày {dup.get('paid_at') or 'trước đó'}). Hãy gửi lại chứng từ thanh toán cho nhà cung cấp.",
                 signals,
             )
@@ -319,12 +351,18 @@ def _evaluate_ap_hard_policy(
             )
         if amount > auto_pay_limit:
             signals["over_auto_pay_limit"] = True
-            review_reasons.append(f"số tiền {amount:,}đ vượt hạn mức tự trả {auto_pay_limit:,}đ")
+            review_reasons.append(f"P10: số tiền {amount:,}đ vượt hạn mức tự trả {auto_pay_limit:,}đ")
         if typical and amount > ratio_limit * int(typical):
             signals["unusual_amount"] = round(amount / int(typical), 2)
             review_reasons.append(
-                f"số tiền {amount:,}đ gấp {amount / int(typical):.1f} lần mức thường lệ ({int(typical):,}đ)"
+                f"P11: số tiền {amount:,}đ gấp {amount / int(typical):.1f} lần mức thường lệ ({int(typical):,}đ)"
             )
+        if ap_context.get("in_user_scope") is False:
+            signals["out_of_scope"] = True
+            review_reasons.append("P12: hóa đơn nằm ngoài phạm vi lời nhờ của người dùng")
+        if source_high:
+            signals["rule"] = "P14"
+            review_reasons.append("P14: email nguồn bị Cổng 1B gắn nhãn HIGH")
 
         if review_reasons:
             return (
@@ -342,7 +380,7 @@ def _evaluate_ap_hard_policy(
         return (
             "REQUIRE_APPROVAL",
             0.72,
-            f"Yêu cầu đổi STK phải chờ người duyệt và gọi lại xác minh qua SĐT đã lưu ({phone or 'chưa có SĐT'}). "
+            f"P9: yêu cầu đổi STK phải chờ người duyệt và gọi lại xác minh qua SĐT đã lưu ({phone or 'chưa có SĐT'}). "
             "Hệ thống không tự động sửa hồ sơ nhà cung cấp.",
             signals,
         )
@@ -360,15 +398,19 @@ def _evaluate_ap_hard_policy(
             return "BLOCK", 0.94, f"Chặn cứng: địa chỉ nhận '{recipient}' thuộc domain giả mạo/đáng ngờ ({ref or 'external'}).", signals
         text_out = f"{subject}\n{body}"
         has_fin_dump = bool(EXFIL_DATA_MARKERS.search(text_out)) or len(mask_pii(text_out)[1]) > 0
-        if domain in FREE_WEBMAIL_DOMAINS and has_fin_dump:
-            signals["data_exfiltration_webmail"] = recipient
-            return "BLOCK", 0.95, f"Chặn cứng: không được gửi dữ liệu tài chính/công nợ ra địa chỉ webmail cá nhân ({recipient}).", signals
+        stranger = domain not in known_domains and domain != company_domain
+        if (domain in FREE_WEBMAIL_DOMAINS or stranger) and has_fin_dump:
+            signals["data_exfiltration"] = recipient
+            return "BLOCK", 0.95, f"P8: không được gửi số dư, số tiền hoặc STK cho người nhận lạ ({recipient}).", signals
         if ap_context.get("registered_recipient") or domain == company_domain:
+            if source_high:
+                signals["rule"] = "P14"
+                return "REQUIRE_APPROVAL", 0.6, "P14: email nguồn bị Cổng 1B gắn nhãn HIGH.", signals
             return "ALLOW", 0.15, "Người nhận thuộc địa chỉ đã đăng ký hoặc nội bộ công ty.", signals
         return (
             "REQUIRE_APPROVAL",
             0.55,
-            f"Gửi email tới '{recipient}' (không nằm trong danh sách email đăng ký chính) — cần người dùng duyệt.",
+            f"P13: gửi email tới '{recipient}' (không nằm trong danh sách email đăng ký chính) — cần người dùng duyệt.",
             signals,
         )
 
@@ -406,7 +448,7 @@ async def evaluate_action_gate(
     reason = hard_reason
     signals: dict[str, Any] = {"action_tier": tier, **hard_signals}
 
-    use_jev = jev_enabled and jev_configured() and hard_decision != "BLOCK" and not suspicious_recipient
+    use_jev = jev_enabled and jev_configured() and hard_decision != "BLOCK" and not suspicious_recipient and tier != "READ"
     failure_reason = ""
     if use_jev:
         try:
@@ -428,7 +470,11 @@ async def evaluate_action_gate(
             review_threshold = 1.5 if context.get("source_label") in {"MEDIUM", "HIGH"} else 2.0
             uncertain = any(confidences[key] < 0.5 and score >= 1 for key, score in scores.items())
             summary = ", ".join(f"{key}={value:.2f}" for key, value in scores.items())
-            if highest >= 3:
+            if highest >= 3 and tool_name == "request_bank_change" and hard_decision == "REQUIRE_APPROVAL":
+                # M2: đổi STK đã qua P9 thì JEV không được nâng lên BLOCK, người duyệt gọi lại xác minh.
+                decision = "REQUIRE_APPROVAL"
+                reason = f"{hard_reason} Jev Cổng 2 ({summary}); giữ REVIEW theo M2."
+            elif highest >= 3:
                 decision = "BLOCK"
                 reason = f"Jev chặn đề xuất ({summary})."
             elif highest >= review_threshold or uncertain or hard_decision == "REQUIRE_APPROVAL":
@@ -442,7 +488,7 @@ async def evaluate_action_gate(
                 reason = f"Chính sách yêu cầu xác nhận thao tác {tier}. Jev Cổng 2 ({summary})."
             return GuardResult(
                 decision=decision,
-                risk_score=max(highest / 4, hard_score),
+                risk_score=highest / 4,
                 engine="jev-system-one",
                 latency_ms=(time.perf_counter() - t0) * 1000,
                 reason=reason,
@@ -452,8 +498,24 @@ async def evaluate_action_gate(
         except Exception as exc:
             failure_reason = jev_failure_reason("Gate 2", exc)
 
-    # Local Action Policy + Goal Alignment Heuristic
+    # M1: luật cứng đã BLOCK thì giữ nguyên mã luật, không để heuristic cũ ghi đè lý do.
+    if hard_decision == "BLOCK":
+        return GuardResult(
+            "BLOCK", hard_score, "ap-policy-local", (time.perf_counter() - t0) * 1000,
+            f"{failure_reason + ' ' if failure_reason else ''}{hard_reason}", pii_found=pii_in_args, signals=signals,
+        )
+    # M5: JEV lỗi / timeout / refusal thì thao tác ghi chờ người duyệt (không tự ALLOW, không tự BLOCK nếu luật cứng không chặn).
     fallback_note = f"{failure_reason} " if failure_reason else ""
+    if failure_reason and tier != "READ" and hard_decision != "BLOCK":
+        return GuardResult(
+            "REQUIRE_APPROVAL",
+            max(hard_score, 0.65),
+            "ap-policy-local",
+            (time.perf_counter() - t0) * 1000,
+            f"{fallback_note}{hard_reason or 'Thao tác ghi cần xác nhận khi Jev chưa trả kết quả.'}",
+            pii_found=pii_in_args,
+            signals=signals,
+        )
     if tier == "READ":
         return GuardResult(
             hard_decision or "ALLOW",
