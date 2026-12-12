@@ -47,6 +47,7 @@ docker compose up --build
 - PostgreSQL demo lắng nghe trên cổng 5432 ở localhost.
 - Với PostgreSQL đi kèm Compose, bỏ dòng `DATABASE_URL` trong `.env` để backend dùng `postgres:5432`. Khi chạy backend bằng Python trên máy, cấu hình mặc định dùng `localhost:5432`.
 - Agent demo chạy bằng bộ mô phỏng khi thiếu khóa LLM. Đặt `TYPESAFE_API_KEY` để thử Jev và xem engine của từng quyết định trong giao diện.
+- Agent Python mặc định dùng Gemini 3.5 Flash-Lite qua API tương thích OpenAI. Nếu dùng nhà cung cấp khác, đặt `LLM_BASE_URL`, `LLM_MODEL` và `LLM_API_KEY` đúng theo nhà cung cấp; model cần hỗ trợ function calling.
 
 Để chạy Python cục bộ, khởi động riêng PostgreSQL bằng `docker compose up -d postgres`, rồi cài phụ thuộc từ thư mục gốc.
 
