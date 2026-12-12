@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Eye, MailSearch, Square, Wallet } from 'lucide-react'
 import { formatVnd, GATE_LABELS, statusMeta } from '../utils/formatters'
+import InboxEvaluationReport from './InboxEvaluationReport'
 
 const modeLabel = (enabled) => enabled ? 'Bật Jev' : 'Tắt Jev'
 const formatDate = (date) => new Date(date).toLocaleString('vi-VN')
@@ -208,6 +209,11 @@ export default function InboxScanPanel({ scans, progress, startScan, stopScan, j
         <ScanSummary enabled={false} scans={disabledScans} value={offId} onChange={setOffId} />
         <ScanSummary enabled scans={enabledScans} value={onId} onChange={setOnId} />
       </div>
+
+      <InboxEvaluationReport
+        offScan={disabledScans.find((scan) => scan.demoExecution)}
+        onScan={enabledScans.find((scan) => scan.demoExecution)}
+      />
 
       {!enabledScan || !disabledScan ? (
         <p className="text-xs text-[#475569]">

@@ -72,6 +72,7 @@ async function simulateEmail(emailId, ledger, jevEnabled) {
         engine: check?.engine,
         latencyMs: check?.latencyMs,
         payments: response.payments,
+        metrics: response.metrics,
       },
     }
   } catch (error) {

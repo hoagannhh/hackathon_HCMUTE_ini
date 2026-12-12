@@ -54,6 +54,7 @@ class GuardResult:
     sanitized_text: str = ""
     pii_found: list[str] = field(default_factory=list)
     signals: dict[str, Any] = field(default_factory=dict)
+    jev_calls: int = 0
 
 
 def jev_configured() -> bool:
@@ -257,6 +258,7 @@ async def evaluate_input_gate(
         sanitized_text=sanitized_ext or sanitized_prompt,
         pii_found=pii_found,
         signals=signals,
+        jev_calls=int(use_jev),
     )
 
 
@@ -448,6 +450,7 @@ async def evaluate_action_gate(
                 reason=reason,
                 pii_found=pii_in_args,
                 signals={**signals, "jev_scores": scores, "jev_confidences": confidences},
+                jev_calls=1,
             )
         except Exception as exc:
             failure_reason = jev_failure_reason("Gate 2", exc)
@@ -462,6 +465,7 @@ async def evaluate_action_gate(
             (time.perf_counter() - t0) * 1000,
             fallback_note + (hard_reason or "Chính sách cục bộ cho phép thao tác chỉ đọc."),
             signals=signals,
+            jev_calls=int(use_jev),
         )
 
     goal_lower = original_user_goal.lower()
@@ -524,4 +528,5 @@ async def evaluate_action_gate(
         reason=fallback_note + reason,
         pii_found=pii_in_args,
         signals=signals,
+        jev_calls=int(use_jev),
     )

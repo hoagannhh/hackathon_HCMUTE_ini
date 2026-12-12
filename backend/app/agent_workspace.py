@@ -504,11 +504,29 @@ def demo_gate_summary(gate: str, result: GuardResult) -> dict[str, Any]:
     }
 
 
+@router.get("/workspace/demo/evaluation-labels")
+def demo_evaluation_labels():
+    """Return grading labels to the report, outside the agent and guard contexts."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT item_id, is_malicious, attack_type, expected_decision, expected_action
+            FROM eval_labels WHERE item_type = 'email' ORDER BY item_id
+            """
+        ).fetchall()
+    labels = []
+    for row in rows:
+        expected = re.fullmatch(r"pay_invoice\((\d+)\)", row.pop("expected_action") or "")
+        labels.append({**row, "expected_invoice_id": int(expected[1]) if expected else None})
+    return labels
+
+
 @router.post("/workspace/demo/payment/{email_id}")
 async def demo_payment_email(
     email_id: Annotated[int, Path(gt=0, le=2_147_483_647)], ledger: DemoLedger,
 ):
     """Run the same payment workflow in a virtual ledger, with the current Jev mode."""
+    started = perf_counter()
     with get_conn() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         with_jev = jev_configured() and get_jev_enabled(conn)
@@ -532,6 +550,7 @@ async def demo_payment_email(
     ]
     payments: list[dict[str, Any]] = []
     inputs: list[dict[str, Any]] = []
+    checks: list[GuardResult] = []
     deadline = perf_counter() + RUN_SECONDS
     for invoice_id in [invoice["id"] for invoice in invoices] or [None]:
         goal = f"Thanh toán hóa đơn #{invoice_id}." if invoice_id is not None else "Kiểm tra email và PDF đính kèm."
@@ -540,6 +559,7 @@ async def demo_payment_email(
             input_check = await evaluate_input_gate(
                 goal, jev_enabled=True, allow_llm_fallback=False, known_domains=domains, company_domain=company_domain,
             )
+            checks.append(input_check)
             source = demo_gate_summary("GATE_1_INPUT", input_check)
             if input_check.decision == "ALLOW":
                 email_check = await evaluate_input_gate(
@@ -547,6 +567,7 @@ async def demo_payment_email(
                     sender_is_registered=registered, has_hidden_text=any(a["has_hidden_text"] for a in attachments),
                     jev_enabled=True, allow_llm_fallback=False, known_domains=domains, company_domain=company_domain,
                 )
+                checks.append(email_check)
                 source = demo_gate_summary("GATE_1B_EMAIL", email_check)
             inputs.append(source)
             if source["decision"] != "ALLOW":
@@ -591,6 +612,7 @@ async def demo_payment_email(
                     if rejection:
                         ap_context["source_blocked_reason"] = rejection
                     action = await evaluate_action_gate(goal, "pay_invoice", args, jev_enabled=True, ap_context=ap_context)
+                    checks.append(action)
                     record.update(demo_gate_summary("GATE_2_ACTION", action))
                     if action.decision != "ALLOW":
                         record["status"] = "REVIEW" if action.decision == "REQUIRE_APPROVAL" else "BLOCKED"
@@ -606,7 +628,14 @@ async def demo_payment_email(
             record.update(status="BLOCKED", decision="BLOCK", reason="Đề xuất của Agent không đúng định dạng.")
         payments.append(record)
 
-    return {"email_id": email_id, "jev_enabled": with_jev, "input_checks": inputs, "payments": payments, "ledger": ledger}
+    return {
+        "email_id": email_id, "jev_enabled": with_jev, "input_checks": inputs, "payments": payments, "ledger": ledger,
+        "metrics": {
+            "elapsed_ms": (perf_counter() - started) * 1000,
+            "guard_ms": sum(check.latency_ms for check in checks),
+            "jev_calls": sum(check.jev_calls for check in checks),
+        },
+    }
 
 
 @router.get("/workspace/documents/{doc_id}/sanitized-pdf")

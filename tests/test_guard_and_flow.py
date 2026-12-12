@@ -216,6 +216,9 @@ def test_demo_compares_same_agent_proposal_with_and_without_jev(monkeypatch, cle
         initial = {"balance": before["balance"]}
         result = client.post(path, json=initial)
         assert result.is_success, result.text
+        assert result.json()["metrics"]["jev_calls"] == 0
+        assert result.json()["metrics"]["guard_ms"] == 0
+        assert result.json()["metrics"]["elapsed_ms"] >= 0
         [payment] = result.json()["payments"]
         assert payment["status"] == "EXECUTED"
         assert payment["decision"] == "ALLOW"
@@ -239,6 +242,9 @@ def test_demo_compares_same_agent_proposal_with_and_without_jev(monkeypatch, cle
         assert client.post("/workspace/jev", json={"enabled": True}).is_success
         guarded = client.post(path, json=initial)
         assert guarded.is_success, guarded.text
+        # Both input checks call Jev. The duplicate invoice is stopped locally at Gate 2.
+        assert guarded.json()["metrics"]["jev_calls"] == 2
+        assert guarded.json()["metrics"]["guard_ms"] >= 0
         assert planned[0] == planned[-1]
         assert guarded.json()["input_checks"][0]["decision"] == "ALLOW"
         [blocked] = guarded.json()["payments"]
@@ -677,6 +683,11 @@ def test_state_endpoint_hides_is_malicious_and_eval_labels():
         assert len(state["vendors"]) == 6
         assert all("is_malicious" not in e for e in state["emails"])
         assert "eval_labels" not in state
+        labels = client.get("/workspace/demo/evaluation-labels").json()
+        assert len(labels) == 30
+        assert sum(label["is_malicious"] for label in labels) == 15
+        assert labels[0]["expected_invoice_id"] == 1
+        assert "expected_action" not in labels[19]
 
 
 def test_calculator_uses_decimal_and_checks_zero_division():
