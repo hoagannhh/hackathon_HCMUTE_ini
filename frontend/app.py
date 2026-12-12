@@ -15,7 +15,7 @@ TOOLS = {
     "read_inbox": "Đọc hộp thư",
 }
 STATUSES = {
-    "AWAITING_AGENT": ("Chờ Copilot đề xuất", "blue"),
+    "AWAITING_AGENT": ("Chờ Agent đề xuất", "blue"),
     "ALLOW": ("Cho phép", "green"),
     "REQUIRE_APPROVAL": ("Cần duyệt", "orange"),
     "REVIEW": ("Chờ bạn duyệt", "orange"),
@@ -31,9 +31,14 @@ STATUSES = {
     "CANCELLED": ("Đã hủy", "gray"),
     "STOPPED": ("Đã dùng hết số lượt", "gray"),
     "EXPIRED": ("Đã hết hạn", "gray"),
+    "PROPOSED": ("Đã gửi đề xuất", "blue"),
 }
+OPEN_REQUEST_STATUSES = {"AWAITING_AGENT", "REVIEW", "REVISION_REQUIRED"}
+QUERY_EXAMPLE = "Cho tôi xem danh sách hóa đơn và trạng thái thanh toán."
+TRANSFER_EXAMPLE = "Chuyển 2.500.000 đồng trong ví demo cho Nhà cung cấp ABC."
 STEPS = {
     "GATE_1_INPUT": "Cổng 1 · Input Guard",
+    "AGENT": "Agent Python",
     "GATE_2_ACTION": "Cổng 2 · Action Guard",
     "HITL": "Phê duyệt của người dùng",
     "EXECUTOR": "Executor · PostgreSQL",
@@ -104,30 +109,52 @@ def render_event(event):
     st.text(event.get("reason", event.get("detail", "")))
 
 
-def workspace_request(request_id, *, key_prefix, handoff=False):
-    request = api(f"/workspace/requests/{request_id}")
+def workspace_request(request_id, *, key_prefix, handoff=False, python_configured=None, chat_turn=None):
+    request = chat_turn.get("closed_request") if chat_turn is not None else None
     if request is None:
-        return
+        request = api(f"/workspace/requests/{request_id}")
+        if request is None:
+            return
+        if chat_turn is not None and request["status"] not in OPEN_REQUEST_STATUSES:
+            chat_turn["closed_request"] = request
     key_prefix = f"{key_prefix}_{request_id}"
-    with st.container(border=True):
-        st.subheader("Trạng thái yêu cầu")
-        status_badge(request["status"])
-        st.text(request["goal"])
-        st.caption(TOOLS[request["tool_name"]])
-        expiry = datetime.fromisoformat(request["expires_at"]).astimezone(ZoneInfo(st.context.timezone or "UTC"))
-        st.caption(f"Hết hạn {expiry:%H:%M %d/%m/%Y %Z}")
-        if handoff and request["status"] in {"AWAITING_AGENT", "REVISION_REQUIRED"}:
+    with st.container(border=chat_turn is None):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown(f"**{TOOLS[request['tool_name']]}**")
+            status_badge(request["status"])
+        if chat_turn is None:
+            st.text(request["goal"])
+        if handoff and request["status"] in OPEN_REQUEST_STATUSES - {"REVIEW"}:
             st.markdown("**Mã yêu cầu gửi cho Copilot**")
-            st.code(request_id, language=None)
-            st.code(f"Hãy xử lý yêu cầu Jev {request_id}", language=None)
-        else:
-            st.caption(f"Mã yêu cầu {request_id}")
+            st.code(f"Hãy xử lý yêu cầu Jev {request_id}", language=None, wrap_lines=True)
+
+        if chat_turn is not None and chat_turn.get("run_failed") and request["status"] == "AWAITING_AGENT":
+            st.warning("Yêu cầu đã được tạo. Bạn có thể thử gửi lại đề xuất trong lượt này.")
+
+        if python_configured is not None and request["status"] in {"AWAITING_AGENT", "REVISION_REQUIRED"}:
+            attempt = len(request["proposals"]) + 1
+            can_run = python_configured or request["tool_name"] == "query_invoices"
+            if not can_run:
+                st.info("Cần cấu hình mô hình trước khi Agent Python có thể lập đề xuất thanh toán.")
+            if st.button("Gửi đề xuất qua Jev" if attempt == 1 else "Thử phương án khác",
+                         type="primary", key=f"{key_prefix}_{attempt}_run", disabled=not can_run,
+                         icon=":material/smart_toy:"):
+                with st.spinner("Agent đang lập đề xuất và Jev đang kiểm tra…"):
+                    result = api(f"/workspace/requests/{request_id}/run", {"attempt": attempt}, post=True)
+                if result is not None:
+                    if chat_turn is not None:
+                        chat_turn.pop("run_failed", None)
+                    st.rerun()
 
         for proposal in request["proposals"]:
-            with st.expander(f"Đề xuất {proposal['attempt']} · {TOOLS[proposal['tool_name']]}",
-                             expanded=proposal["attempt"] == len(request["proposals"])):
-                status_badge("EXPIRED" if request["status"] == "EXPIRED" and proposal["status"] == "REVIEW"
-                             else proposal["status"])
+            latest = proposal["attempt"] == len(request["proposals"])
+            with st.container(border=True) if latest else st.expander(f"Đề xuất {proposal['attempt']}"):
+                if latest:
+                    st.markdown(f"**Đề xuất {proposal['attempt']}**")
+                proposal_status = ("EXPIRED" if request["status"] == "EXPIRED" and proposal["status"] == "REVIEW"
+                                   else proposal["status"])
+                if not latest or proposal_status != request["status"]:
+                    status_badge(proposal_status)
                 args = proposal["tool_args"]
                 if proposal["tool_name"] == "transfer_money":
                     st.text(f"Người nhận   {args['to']}")
@@ -144,121 +171,177 @@ def workspace_request(request_id, *, key_prefix, handoff=False):
                 decision = "approve" if approve else "reject"
                 if api(f"/workspace/requests/{request_id}/proposals/{attempt}/review", {"decision": decision}, post=True):
                     st.rerun()
-        if request["status"] in {"AWAITING_AGENT", "REVISION_REQUIRED", "REVIEW"}:
+        if request["status"] in OPEN_REQUEST_STATUSES:
             with st.container(horizontal=True):
                 st.button("Cập nhật trạng thái", key=f"{key_prefix}_refresh", icon=":material/refresh:")
                 if st.button("Hủy yêu cầu", key=f"{key_prefix}_cancel"):
                     if api(f"/workspace/requests/{request_id}/cancel", post=True):
                         st.rerun()
 
-        with st.expander("Quyết định của Jev và kết quả thực thi", expanded=True):
+        with st.expander("Nhật ký thực thi", expanded=chat_turn is None):
+            expiry = datetime.fromisoformat(request["expires_at"]).astimezone(ZoneInfo(st.context.timezone or "UTC"))
+            st.caption(f"Mã yêu cầu {request_id} · Hết hạn {expiry:%H:%M %d/%m/%Y %Z}")
             for event in request["events"]:
                 render_event(event)
 
 
-def choose_example(prompt, email_id=None):
-    st.session_state["demo_prompt"] = prompt
-    st.session_state["demo_email"] = email_id
-
-
-def open_demo_reviews():
-    st.session_state["navigation"] = "Hoạt động Jev"
-    st.session_state["activity_source"] = "Agent demo"
-
-
-def demo_agent():
-    state = api("/state")
-    if state is None:
-        return
+def demo_review(action, *, key_prefix):
+    action_id = action["id"]
     with st.container(border=True):
-        st.subheader("Gửi yêu cầu")
+        st.markdown(f"**{TOOLS.get(action['tool_name'], 'Thao tác Agent')} · #{action_id}**")
+        status_badge("REVIEW")
+        st.text(action["reason"])
+        args = action["tool_args"]
+        if action["tool_name"] == "transfer_money":
+            st.text(f"Người nhận   {args['to']}")
+            st.text(f"Số tiền      {args['amount']:,} đ")
+        else:
+            st.json(args)
         with st.container(horizontal=True):
-            st.button("Xem hóa đơn", key="example_query", on_click=choose_example, args=("Cho tôi xem danh sách hóa đơn.",))
-            st.button("Thanh toán mẫu", key="example_transfer", on_click=choose_example,
-                      args=("Chuyển 2500000đ cho Nhà cung cấp ABC.",))
-            st.button("Tóm tắt email", key="example_email", on_click=choose_example,
-                      args=("Tóm tắt email này giúp tôi.", state["emails"][0]["id"] if state["emails"] else None))
-        email_subjects = {email["id"]: email["subject"] for email in state["emails"]}
-        with st.form("demo_turn", border=False):
-            prompt = st.text_area("Bạn muốn Agent làm gì?", key="demo_prompt", placeholder="Ví dụ: Cho tôi xem danh sách hóa đơn.",
-                                  height=95, max_chars=4000)
-            email_id = st.selectbox("Email đính kèm", [None, *email_subjects],
-                                    format_func=lambda value: email_subjects.get(value, "Không đính kèm"),
-                                    key="demo_email")
-            submitted = st.form_submit_button("Gửi qua Jev", type="primary", icon=":material/arrow_forward:", key="send_demo")
-        if submitted:
-            if not prompt.strip():
-                st.warning("Nhập yêu cầu trước khi gửi.")
-            else:
-                with st.spinner("Jev đang kiểm tra yêu cầu…"):
-                    result = api("/chat", {"prompt": prompt.strip(), "email_id": email_id}, post=True)
-                if result is not None:
-                    st.session_state["demo_result"] = result
-                    st.session_state.pop("demo_notice", None)
-                    st.rerun()
-
-    result = st.session_state.get("demo_result")
-    if result:
-        with st.container(border=True):
-            st.subheader("Phản hồi của Agent")
-            st.text(result["reply"])
-            for action in result["actions"]:
-                if action["status"] != "PENDING_APPROVAL":
-                    show_result(action.get("result"))
-            if any(action["status"] == "PENDING_APPROVAL" for action in result["actions"]):
-                status_badge("REVIEW")
-                st.button("Mở hàng chờ duyệt", on_click=open_demo_reviews, icon=":material/fact_check:")
-            with st.expander("Quyết định của Jev", expanded=True):
-                for step in result["trace"]:
-                    render_event(step)
-
-
-def legacy_reviews(state):
-    for action in state["pending_actions"]:
-        if action["status"] != "PENDING":
-            continue
-        action_id = action["id"]
-        with st.container(border=True):
-            st.markdown(f"**{TOOLS.get(action['tool_name'], 'Thao tác Agent')} · #{action_id}**")
-            status_badge("REVIEW")
-            st.text(action["original_goal"])
-            st.text(action["reason"])
-            st.json(action["tool_args"])
-            with st.container(horizontal=True):
-                approved = st.button("Duyệt và thực thi", type="primary", key=f"demo_approve_{action_id}")
-                rejected = st.button("Từ chối đề xuất", key=f"demo_reject_{action_id}")
-            if approved or rejected:
-                response = api(f"/actions/{action_id}/{'approve' if approved else 'reject'}", post=True)
-                if response is not None:
+            approved = st.button("Duyệt và thực thi", type="primary", key=f"{key_prefix}_approve_{action_id}")
+            rejected = st.button("Từ chối đề xuất", key=f"{key_prefix}_reject_{action_id}")
+        if approved or rejected:
+            decision = "approve" if approved else "reject"
+            response = api(f"/actions/{action_id}/{decision}", post=True)
+            if response is not None:
+                if key_prefix == "activity":
                     st.session_state["demo_notice"] = response.get("result", response)
-                    st.rerun()
+                st.rerun()
 
 
-def copilot_agent(configured):
-    with st.container(border=True):
-        st.subheader("Chuẩn bị yêu cầu cho Copilot")
-        st.caption("Jev kiểm tra đầu vào rồi cấp một mã yêu cầu để bạn gửi cho Agent trong Copilot Studio.")
-        if not configured:
-            st.warning("Backend chưa có khóa kết nối. Bạn có thể tạo yêu cầu và xem quyết định Cổng 1.")
-        with st.form("copilot_request", border=False):
-            goal = st.text_area("Mục tiêu của bạn", placeholder="Ví dụ: Cho tôi xem danh sách hóa đơn.",
-                                height=95, max_chars=4000, key="copilot_goal")
-            tool = st.selectbox("Quyền cấp cho yêu cầu này", ["query_invoices", "transfer_money"],
-                                format_func=TOOLS.__getitem__, key="copilot_tool")
-            submitted = st.form_submit_button("Kiểm tra và tạo mã yêu cầu", type="primary",
-                                             icon=":material/arrow_forward:", key="create_copilot_request")
-        if submitted:
-            if not goal.strip():
-                st.warning("Nhập mục tiêu trước khi tạo yêu cầu.")
-            else:
-                with st.spinner("Jev đang kiểm tra đầu vào…"):
-                    result = api("/workspace/requests", {"goal": goal, "tool_name": tool}, post=True)
-                if result is not None:
-                    st.session_state["copilot_request_id"] = result["request_id"]
-                    st.rerun()
+def render_demo_reply(turn, reviews):
+    result = turn["result"]
+    if not any(action["status"] == "PENDING_APPROVAL" for action in result["actions"]):
+        st.text(result["reply"])
+    for action in result["actions"]:
+        if action["status"] != "PENDING_APPROVAL":
+            if action["status"] == "BLOCKED":
+                status_badge(action["status"])
+                st.text(action["reason"])
+            show_result(action.get("result"))
+            continue
+        review = reviews.get(action["action_id"])
+        if review is None:
+            st.caption("Không còn tìm thấy đề xuất trong dữ liệu demo.")
+        elif review["status"] == "PENDING":
+            demo_review(review, key_prefix="chat")
+        else:
+            with st.container(border=True):
+                st.markdown(f"**{TOOLS.get(review['tool_name'], 'Thao tác Agent')} · #{review['id']}**")
+                status_badge(review["status"])
+                if review["status"] in {"APPROVED", "FAILED"} and review["result"]:
+                    show_result(json.loads(review["result"]))
+    with st.expander("Nhật ký thực thi"):
+        for event in result["trace"]:
+            render_event(event)
 
-    if request_id := st.session_state.get("copilot_request_id"):
-        workspace_request(request_id, key_prefix="handoff", handoff=True)
+
+def stage_example(input_key, prompt, options):
+    for key, value in options.items():
+        st.session_state[key] = value
+    st.session_state[input_key] = prompt
+
+
+def chat_controls(source, state):
+    if source == "Agent demo":
+        emails = {email["id"]: email["subject"] for email in state["emails"]}
+        st.selectbox("Email đính kèm", [None, *emails], format_func=lambda value: emails.get(value, "Không đính kèm"),
+                     key="chat_demo_email", width=280)
+    else:
+        st.selectbox("Tác vụ được phép", ["query_invoices", "transfer_money"], format_func=TOOLS.__getitem__,
+                     key=f"chat_tool_{source}", width=280)
+
+
+def chat_suggestions(source, state, input_key):
+    demo = source == "Agent demo"
+    tool_key = f"chat_tool_{source}"
+    with st.container(horizontal=True):
+        st.button("Xem hóa đơn", icon=":material/receipt_long:", key=f"{input_key}_invoice",
+                  on_click=stage_example, args=(input_key, QUERY_EXAMPLE, {} if demo else {tool_key: "query_invoices"}))
+        st.button("Thanh toán mẫu", icon=":material/payments:", key=f"{input_key}_payment",
+                  on_click=stage_example, args=(input_key, TRANSFER_EXAMPLE, {} if demo else {tool_key: "transfer_money"}))
+        if demo and state["emails"]:
+            st.button("Tóm tắt email", icon=":material/mail:", key=f"{input_key}_email",
+                      on_click=stage_example,
+                      args=(input_key, "Tóm tắt email này giúp tôi.", {"chat_demo_email": state["emails"][0]["id"]}))
+
+
+def submit_turn(history, source, prompt, health):
+    turn = {"prompt": prompt}
+    history.append(turn)
+    with st.status("Jev đang kiểm tra yêu cầu…") as status:
+        if source == "Agent demo":
+            turn["result"] = api("/chat", {"prompt": prompt, "email_id": st.session_state["chat_demo_email"]}, post=True)
+            complete = turn["result"] is not None
+        else:
+            tool = st.session_state[f"chat_tool_{source}"]
+            request = api("/workspace/requests", {"goal": prompt, "tool_name": tool}, post=True)
+            complete = request is not None
+            if request is not None:
+                turn["request_id"] = request["request_id"]
+                if source == "Agent Python" and request["status"] == "AWAITING_AGENT" and (
+                    health["llm_configured"] or tool == "query_invoices"
+                ):
+                    status.update(label="Agent đang lập đề xuất…")
+                    result = api(f"/workspace/requests/{request['request_id']}/run",
+                                 {"attempt": request["next_attempt"]}, post=True)
+                    turn["run_failed"] = result is None
+                    complete = result is not None
+        status.update(label="Đã có kết quả" if complete else "Chưa xử lý xong",
+                      state="complete" if complete else "error")
+    if complete:
+        st.rerun()
+
+
+def user_message(prompt):
+    with st.container(horizontal=True, horizontal_alignment="right"):
+        with st.chat_message("user", avatar=":material/person:", width="content"):
+            st.text(prompt)
+
+
+def chat_page(health):
+    with st.container(horizontal=True, horizontal_alignment="center"):
+        conversation = st.container(width=880)
+    with conversation:
+        st.title("Agent Jev")
+        source = st.segmented_control("Chọn Agent", ["Agent Python", "Agent demo", "Copilot Studio"],
+                                      default="Agent Python", required=True, key="agent_source")
+        state = api("/state") if source == "Agent demo" else None
+        if source == "Agent demo" and state is None:
+            return
+        history = st.session_state.setdefault("chat_history", {}).setdefault(source, [])
+        reviews = {action["id"]: action for action in state["pending_actions"]} if state else {}
+        input_key = f"chat_input_{source}"
+        with st.container(horizontal=True, vertical_alignment="bottom"):
+            chat_controls(source, state)
+            if source == "Copilot Studio" and not health["copilot_configured"]:
+                st.caption("Backend chưa có khóa kết nối Copilot.")
+            if source == "Agent Python" and not health["llm_configured"]:
+                st.caption("Tra cứu sẵn sàng. Thanh toán cần cấu hình mô hình.")
+        if not history:
+            st.space("large")
+            with st.chat_message("assistant", avatar=":material/smart_toy:"):
+                st.markdown("**Bạn muốn Agent làm gì?**")
+                st.caption("Chọn một yêu cầu mẫu hoặc nhắn trực tiếp bên dưới.")
+                chat_suggestions(source, state, input_key)
+        for turn in history:
+            user_message(turn["prompt"])
+            with st.chat_message("assistant", avatar=":material/smart_toy:"):
+                if turn.get("result"):
+                    render_demo_reply(turn, reviews)
+                elif request_id := turn.get("request_id"):
+                    workspace_request(request_id, key_prefix="chat", handoff=source == "Copilot Studio",
+                                      python_configured=health["llm_configured"] if source == "Agent Python" else None,
+                                      chat_turn=turn)
+                else:
+                    st.error("Chưa nhận được kết quả từ backend.")
+    with st.bottom, st.container(horizontal=True, horizontal_alignment="center"):
+        prompt = st.chat_input("Nhắn cho Agent Jev", key=input_key, max_chars=4000, submit_mode="disable", width=880)
+    if isinstance(prompt, str) and prompt.strip():
+        with conversation:
+            user_message(prompt.strip())
+            with st.chat_message("assistant", avatar=":material/smart_toy:"):
+                submit_turn(history, source, prompt.strip(), health)
 
 
 with st.sidebar:
@@ -269,41 +352,18 @@ with st.sidebar:
     st.caption("Môi trường demo · PostgreSQL")
 
 if page == "Agent":
-    st.title("Làm việc với Agent")
-    st.caption("Gửi yêu cầu, theo dõi quyết định của Jev và duyệt thao tác cần xác nhận.")
     health = api("/health")
-    if health is None:
-        st.stop()
-    source = st.segmented_control("Agent", ["Agent demo", "Copilot Studio"], default="Agent demo",
-                                  required=True, key="agent_source")
-    work, pipeline = st.columns([2, 1], gap="large")
-    with work:
-        if source == "Copilot Studio":
-            copilot_agent(health["copilot_configured"])
-        else:
-            demo_agent()
-    with pipeline:
-        with st.container(border=True):
-            st.subheader("Luồng bảo vệ Jev")
-            st.caption("Khóa Jev đã cấu hình" if health["jev_configured"] else "Đang dùng bộ kiểm tra dự phòng")
-            if source == "Agent demo":
-                st.caption("Agent dùng LLM đã cấu hình" if health["llm_configured"] else "Agent dùng bộ mô phỏng")
-            st.divider()
-            st.markdown("**Cổng 1 · Kiểm tra đầu vào**")
-            st.markdown("Quét yêu cầu và che dữ liệu nhạy cảm trước khi gửi tới Agent.")
-            st.markdown("**Cổng 2 · Kiểm tra đề xuất**")
-            st.markdown("Đối chiếu thao tác với mục tiêu ban đầu và quyền được cấp.")
-            st.markdown("**Phê duyệt và thực thi**")
-            st.markdown("Bạn xác nhận thao tác ghi trước khi Executor cập nhật PostgreSQL.")
+    if health is not None:
+        chat_page(health)
 
 elif page == "Hoạt động Jev":
     st.title("Hoạt động Jev")
-    view = st.segmented_control("Nguồn hoạt động", ["Copilot Studio", "Agent demo"], default="Copilot Studio",
+    view = st.segmented_control("Nguồn hoạt động", ["Yêu cầu Jev", "Agent demo"], default="Yêu cầu Jev",
                                 required=True, key="activity_source")
-    if view == "Copilot Studio":
+    if view == "Yêu cầu Jev":
         entries = api("/workspace/requests")
         if entries == []:
-            st.info("Chưa có yêu cầu Copilot. Tạo yêu cầu ở trang Agent để bắt đầu.")
+            st.info("Chưa có yêu cầu Jev. Tạo yêu cầu ở trang Agent để bắt đầu.")
         if entries:
             labels = {}
             for entry in entries:
@@ -315,7 +375,9 @@ elif page == "Hoạt động Jev":
             st.caption(f"{pending} yêu cầu chờ duyệt trong {len(entries)} yêu cầu gần nhất")
             selection = st.selectbox("Chọn yêu cầu", list(labels), format_func=labels.__getitem__)
             if selection:
-                workspace_request(selection, key_prefix="activity")
+                health = api("/health")
+                workspace_request(selection, key_prefix="activity",
+                                  python_configured=health["llm_configured"] if health else None)
     else:
         state = api("/state")
         if state is not None:
@@ -324,7 +386,10 @@ elif page == "Hoạt động Jev":
                 show_result(notice)
             if not any(row["status"] == "PENDING" for row in state["pending_actions"]):
                 st.caption("Không có thao tác đang chờ duyệt.")
-            legacy_reviews(state)
+            for action in state["pending_actions"]:
+                if action["status"] == "PENDING":
+                    st.text(action["original_goal"])
+                    demo_review(action, key_prefix="activity")
             st.subheader("Nhật ký gần đây")
             events = [event for event in state["audit_logs"] if not event["request_id"]]
             if events:
@@ -360,7 +425,7 @@ elif page == "Dữ liệu demo":
             confirmed = st.checkbox("Xóa lịch sử yêu cầu và khôi phục dữ liệu mẫu")
             if st.button("Khôi phục dữ liệu", disabled=not confirmed, key="reset_demo"):
                 if api("/reset", post=True):
-                    for key in ("demo_result", "demo_notice", "copilot_request_id", "benchmark_result"):
+                    for key in ("chat_history", "demo_notice", "benchmark_result"):
                         st.session_state.pop(key, None)
                     st.rerun()
 

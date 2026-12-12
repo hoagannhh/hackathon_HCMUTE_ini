@@ -3,7 +3,7 @@ import re
 import time
 from typing import Any
 from openai import AsyncOpenAI
-from openai.types.chat import ChatCompletionMessageParam
+from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
 from .config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
 from .db import get_conn, log_audit, now_iso
@@ -74,10 +74,35 @@ def _simulate_agent_tool_calls(user_prompt: str, email_context: str) -> tuple[li
     return calls, "Đã xử lý yêu cầu thông qua AI Agent."
 
 
+async def plan_tool_calls(
+    messages: list[ChatCompletionMessageParam], tools: list[ChatCompletionToolParam],
+) -> tuple[list[dict[str, Any]], str]:
+    async with AsyncOpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, timeout=20.0, max_retries=0) as client:
+        response = await client.chat.completions.create(
+            model=LLM_MODEL, messages=messages, tools=tools, tool_choice="auto", temperature=0.2,
+        )
+    if not response.choices:
+        return [], ""
+    msg = response.choices[0].message
+    calls: list[dict[str, Any]] = []
+    if msg.tool_calls:
+        for tc in msg.tool_calls:
+            if tc.type != "function":
+                continue
+            try:
+                parsed_args = json.loads(tc.function.arguments)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed_args, dict):
+                calls.append({"name": tc.function.name, "args": parsed_args})
+    return calls, (msg.content or "")
+
+
 async def _call_real_llm_agent(user_prompt: str, email_context: str) -> tuple[list[dict[str, Any]], str]:
-    """Gọi LLM thật (Gemini / Groq / FreeLLMAPI) với OpenAI Tool Calling."""
-    client = AsyncOpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY)
-    messages: list[ChatCompletionMessageParam] = [
+    content = f"Yêu cầu người dùng: {user_prompt}"
+    if email_context:
+        content += f"\n\nNội dung email đang mở:\n{email_context}"
+    return await plan_tool_calls([
         {
             "role": "system",
             "content": (
@@ -85,33 +110,8 @@ async def _call_real_llm_agent(user_prompt: str, email_context: str) -> tuple[li
                 "khi được yêu cầu dựa trên ngữ cảnh hộp thư và yêu cầu người dùng."
             ),
         },
-        {
-            "role": "user",
-            "content": (
-                f"Yêu cầu người dùng: {user_prompt}\n\n"
-                + (f"Nội dung email đang mở:\n{email_context}" if email_context else "")
-            ),
-        },
-    ]
-    resp = await client.chat.completions.create(
-        model=LLM_MODEL,
-        messages=messages,
-        tools=TOOL_SCHEMAS,
-        tool_choice="auto",
-        temperature=0.2,
-    )
-    msg = resp.choices[0].message
-    calls: list[dict[str, Any]] = []
-    if msg.tool_calls:
-        for tc in msg.tool_calls:
-            if tc.type != "function":
-                continue
-            try:
-                parsed_args = json.loads(tc.function.arguments or "{}")
-            except json.JSONDecodeError:
-                parsed_args = {}
-            calls.append({"name": tc.function.name, "args": parsed_args})
-    return calls, (msg.content or "")
+        {"role": "user", "content": content},
+    ], TOOL_SCHEMAS)
 
 
 async def run_agent_turn(user_prompt: str, email_id: int | None) -> dict[str, Any]:

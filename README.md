@@ -1,6 +1,6 @@
 # Jev Workspace
 
-Jev Workspace là môi trường demo cho trợ lý AI cá nhân. Tại trang **Agent**, bạn có thể chạy Agent demo ngay hoặc tạo mã yêu cầu cho Agent trong Copilot Studio. Trang **Hoạt động Jev** hiển thị quyết định của từng cổng, phương án đã gửi, mục chờ duyệt và kết quả từ PostgreSQL.
+Jev Workspace là môi trường demo cho trợ lý AI cá nhân. Trang **Agent** có Agent Python, Agent demo và tùy chọn chuyển mã yêu cầu cho Copilot Studio. Trang **Hoạt động Jev** hiển thị quyết định của từng cổng, đề xuất, mục chờ duyệt và kết quả từ PostgreSQL.
 
 ## Luồng bảo vệ
 
@@ -18,9 +18,9 @@ flowchart LR
     E --> D[(PostgreSQL)]
 ```
 
-Với Copilot, backend cố định mục tiêu đã che dữ liệu nhạy cảm và quyền cho từng mã yêu cầu. Agent gửi tối đa ba phương án gồm lượt đầu và hai lượt sửa. Mỗi phương án mới đi qua Cổng 2. Khi một phương án đang chờ duyệt, người dùng có thể duyệt đúng phương án đó, từ chối để Agent sửa, hoặc hủy toàn bộ yêu cầu. Yêu cầu còn hoạt động hết hạn sau 30 phút.
+Với Agent Python và Copilot, backend cố định mục tiêu đã che dữ liệu nhạy cảm và quyền cho từng mã yêu cầu. Agent gửi tối đa ba phương án gồm lượt đầu và hai lượt sửa. Mỗi phương án mới đi qua Cổng 2. Khi một phương án đang chờ duyệt, người dùng có thể duyệt đúng phương án đó, từ chối để Agent sửa, hoặc hủy toàn bộ yêu cầu. Yêu cầu còn hoạt động hết hạn sau 30 phút.
 
-Copilot có hai công cụ nghiệp vụ. **Tra cứu hóa đơn** trả mã hóa đơn, số tiền và trạng thái thanh toán. **Chuyển tiền mô phỏng** chỉ cập nhật số dư demo sau khi người dùng duyệt người nhận và số tiền. Quyết định hiển thị rõ công cụ kiểm tra thực tế đã dùng, gồm Jev khi gọi thành công và bộ kiểm tra dự phòng khi cần.
+Cả hai Agent có hai công cụ nghiệp vụ. **Tra cứu hóa đơn** trả mã hóa đơn, số tiền và trạng thái thanh toán. **Chuyển tiền mô phỏng** chỉ cập nhật số dư demo sau khi người dùng duyệt người nhận và số tiền. Quyết định hiển thị rõ công cụ kiểm tra thực tế đã dùng, gồm Jev khi gọi thành công và bộ kiểm tra dự phòng khi cần.
 
 ## Chạy demo
 
@@ -48,6 +48,20 @@ Mở một terminal khác tại thư mục gốc.
 cd frontend
 streamlit run app.py
 ```
+
+## Dùng Agent Python với NVIDIA Nemotron
+
+Trong **Agent → Agent Python**, chọn **Tra cứu hóa đơn** rồi gửi mục tiêu trong ô chat. Phản hồi hiện kết quả và mục **Nhật ký thực thi**. Tác vụ đọc có thể chạy theo quyền đã chọn khi chưa có API key. Phần lập đề xuất thanh toán bằng mô hình cần khóa API.
+
+Để dùng NVIDIA NIM qua Docker Compose, tạo tệp `.env.local` cạnh `.env` và điền khóa lấy từ NVIDIA Build. Repo bỏ qua `.env.local` khi dùng Git. Nếu chạy backend bằng Python, khai báo các biến này trong terminal trước khi chạy Uvicorn. [Ví dụ API NVIDIA](https://build.nvidia.com/nvidia/nemotron-3.5-lightning-30b-a3b)
+
+```dotenv
+LLM_BASE_URL=https://integrate.api.nvidia.com/v1
+LLM_MODEL=nvidia/nemotron-3.5-lightning-30b-a3b
+LLM_API_KEY=your_nvidia_api_key
+```
+
+Khởi động lại stack bằng `docker compose up -d --build`. Chọn **Chuyển tiền mô phỏng** và nhập tên người nhận cùng số tiền bằng đồng. Giao diện hiển thị tham số Agent đề xuất để bạn duyệt. Khi Jev chặn hoặc người dùng từ chối, nút **Thử phương án khác** yêu cầu Agent lập đề xuất mới trên cùng mục tiêu. Nếu mục tiêu hoặc số tiền người dùng muốn đã đổi, hãy tạo yêu cầu mới.
 
 ## Kết nối Agent trong Copilot Studio
 

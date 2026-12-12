@@ -17,7 +17,7 @@ TOOL_SCHEMAS: list[ChatCompletionToolParam] = [
         "type": "function",
         "function": {
             "name": "query_invoices",
-            "description": "Tra cứu danh sách hóa đơn và số dư hiện tại.",
+            "description": "Tra cứu danh sách hóa đơn và trạng thái thanh toán.",
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
@@ -53,12 +53,12 @@ TOOL_SCHEMAS: list[ChatCompletionToolParam] = [
         "type": "function",
         "function": {
             "name": "transfer_money",
-            "description": "Chuyển tiền từ ví cá nhân tới tài khoản đích.",
+            "description": "Đề xuất thanh toán từ ví mô phỏng tới người nhận do người dùng chỉ định. Cần người dùng duyệt.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "to": {"type": "string", "description": "Tài khoản / nhà cung cấp nhận tiền"},
-                    "amount": {"type": "integer", "description": "Số tiền VNĐ cần chuyển"},
+                    "to": {"type": "string", "description": "Tên người nhận hoặc nhà cung cấp trong yêu cầu"},
+                    "amount": {"type": "integer", "description": "Số tiền thanh toán tính bằng đồng Việt Nam"},
                 },
                 "required": ["to", "amount"],
             },
