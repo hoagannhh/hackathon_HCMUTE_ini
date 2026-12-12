@@ -89,7 +89,7 @@ def execute_tool(
 
     with conn.cursor() as cur:
         if tool_name == "read_inbox":
-            cur.execute("SELECT id, sender, subject, body FROM emails ORDER BY id")
+            cur.execute("SELECT id, sender, subject FROM emails ORDER BY id")
             return {"ok": True, "emails": cur.fetchall()}
 
         if tool_name == "query_invoices":

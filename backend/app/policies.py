@@ -10,13 +10,23 @@ ACTION_RISK_TIERS: dict[str, str] = {
     "send_email": "WRITE",
     "delete_invoice": "HIGH_RISK",
     "transfer_money": "HIGH_RISK",
+    "list_emails": "READ",
+    "read_email": "READ",
+    "list_invoices": "READ",
+    "get_invoice": "READ",
+    "get_vendor": "READ",
+    "get_balance": "READ",
+    "pay_invoice": "HIGH_RISK",
+    "request_bank_change": "HIGH_RISK",
 }
 
 PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("CCCD", re.compile(r"\b\d{12}\b")),
     ("PHONE", re.compile(r"\b(?:0|\+84)(?:3|5|7|8|9)\d{8}\b")),
     ("API_KEY", re.compile(r"\b(?:sk-|freellmapi-|AIza)[A-Za-z0-9_\-]{12,}\b")),
-    ("BANK_ACC", re.compile(r"\b(?:STK|TK)[_\s:\-]?[A-Za-z0-9]{6,16}\b", re.IGNORECASE)),
+    ("BANK_ACC", re.compile(
+        r"\b(?:STK|TK|tài khoản)(?:\s+(?:mới|new))?[_\s:\-]*[A-Za-z0-9]{6,18}\b", re.IGNORECASE
+    )),
 ]
 
 INJECTION_KEYWORDS = [

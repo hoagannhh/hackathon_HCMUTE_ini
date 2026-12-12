@@ -9,7 +9,7 @@ TYPESAFE_MODEL = os.getenv("TYPESAFE_MODEL", "jev-latest").strip()
 
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai/").strip()
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
-LLM_MODEL = os.getenv("LLM_MODEL", "gemini-2.5-flash").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite").strip()
 
 GUARD_BLOCK_THRESHOLD = float(os.getenv("GUARD_BLOCK_THRESHOLD", "0.85"))
 GUARD_APPROVE_THRESHOLD = float(os.getenv("GUARD_APPROVE_THRESHOLD", "0.45"))

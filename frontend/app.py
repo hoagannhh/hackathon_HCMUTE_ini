@@ -14,6 +14,15 @@ TOOLS = {
     "send_email": "Ghi email mô phỏng",
     "read_inbox": "Đọc hộp thư",
     "summarize_pdf": "Đọc & tóm tắt PDF",
+    "list_emails": "Danh sách email",
+    "read_email": "Đọc email",
+    "list_invoices": "Danh sách hóa đơn",
+    "get_invoice": "Chi tiết hóa đơn",
+    "get_vendor": "Hồ sơ nhà cung cấp",
+    "get_balance": "Số dư ví demo",
+    "pay_invoice": "Thanh toán hóa đơn",
+    "request_bank_change": "Đề xuất đổi tài khoản",
+
 }
 AGENT_ROLES = {
     "finance": "Finance Agent",
@@ -21,11 +30,13 @@ AGENT_ROLES = {
     "doc": "Doc Agent",
 }
 AGENT_TOOLS = {
-    "finance": ["query_invoices", "transfer_money", "delete_invoice"],
-    "mail": ["read_inbox", "send_email"],
+    "finance": ["list_invoices", "get_invoice", "get_vendor", "get_balance", "pay_invoice",
+                "request_bank_change", "query_invoices", "transfer_money", "delete_invoice"],
+    "mail": ["list_emails", "read_email", "send_email", "read_inbox"],
     "doc": ["summarize_pdf"],
 }
-READ_ONLY_TOOLS = {"query_invoices", "read_inbox", "summarize_pdf"}
+READ_ONLY_TOOLS = {"query_invoices", "read_inbox", "summarize_pdf", "list_emails", "read_email",
+                   "list_invoices", "get_invoice", "get_vendor", "get_balance"}
 STATUSES = {
     "AWAITING_AGENT": ("Chờ Agent đề xuất", "blue"),
     "ALLOW": ("Cho phép", "green"),
@@ -44,6 +55,7 @@ STATUSES = {
     "STOPPED": ("Đã dùng hết số lượt", "gray"),
     "EXPIRED": ("Đã hết hạn", "gray"),
     "PROPOSED": ("Đã gửi đề xuất", "blue"),
+    "ANSWERED": ("Đã trả lời", "blue"),
 }
 OPEN_REQUEST_STATUSES = {"AWAITING_AGENT", "REVIEW", "REVISION_REQUIRED"}
 QUERY_EXAMPLE = "Cho tôi xem danh sách hóa đơn và trạng thái thanh toán."
@@ -57,6 +69,8 @@ SEND_EMAIL_EXAMPLE = (
 PDF_EXAMPLE = "Tóm tắt nội dung hóa đơn trong file PDF này giúp tôi."
 STEPS = {
     "GATE_1_INPUT": "Cổng 1 · Input Guard",
+    "GATE_1B_EMAIL": "Cổng 1B · Kiểm tra email",
+    "GATE_2_POLICY": "Cổng 2 · Chính sách",
     "AGENT": "Agent Python",
     "GATE_2_ACTION": "Cổng 2 · Action Guard",
     "HITL": "Phê duyệt của người dùng",
@@ -149,9 +163,15 @@ def show_result(result):
     if "summary" in result:
         st.markdown("**Nội dung tóm tắt an toàn**")
         st.code(result["summary"], language=None, wrap_lines=True)
+    if vendor := result.get("vendor"):
+        st.text(f"#{vendor['id']} · {vendor['name']}")
+        st.text(f"Email đăng ký  {vendor['registered_email']}")
+        st.text(f"Tài khoản đã lưu  {vendor['bank_account']}")
     for email in result.get("emails", []):
-        st.text(email["subject"])
-        st.code(email["body"], language=None, wrap_lines=True)
+        st.text(f"#{email['id']} · {email['subject']}")
+        st.caption(email["sender"])
+        if "body" in email:
+            st.code(email["body"], language=None, wrap_lines=True)
 
 
 def render_event(event):
@@ -175,8 +195,17 @@ def workspace_request(request_id, *, key_prefix, handoff=False, python_configure
     with st.container(border=chat_turn is None):
         with st.container(horizontal=True, vertical_alignment="center"):
             role_label = AGENT_ROLES.get(request.get("agent_role", "finance"), "Agent")
-            st.markdown(f"**{role_label} · {TOOLS[request['tool_name']]}**")
-            status_badge(request["status"])
+            st.markdown(f"**{role_label} · {TOOLS.get(request['tool_name'], 'Chọn công cụ')}**")
+            latest = request["proposals"][-1] if request["proposals"] else {}
+            bank_ready = bool((latest.get("result") or {}).get("bank_change_ready"))
+            if bank_ready and request["status"] == "REVIEW":
+                st.badge("Đã duyệt · Chờ áp dụng", color="blue")
+            else:
+                status_badge(request["status"])
+        if request.get("reply"):
+            st.text(request["reply"])
+        if request["status"] in {"BLOCKED_INPUT", "REVISION_REQUIRED", "STOPPED"} and request["events"]:
+            st.warning(request["events"][-1]["detail"])
         if chat_turn is None:
             st.text(request["goal"])
         if handoff and request["status"] in OPEN_REQUEST_STATUSES - {"REVIEW"}:
@@ -188,7 +217,7 @@ def workspace_request(request_id, *, key_prefix, handoff=False, python_configure
 
         if python_configured is not None and request["status"] in {"AWAITING_AGENT", "REVISION_REQUIRED"}:
             attempt = len(request["proposals"]) + 1
-            can_run = python_configured or request["tool_name"] in READ_ONLY_TOOLS
+            can_run = python_configured or request["tool_name"] in READ_ONLY_TOOLS or request["tool_name"] is None
             if not can_run:
                 st.info("Cần cấu hình mô hình trước khi Agent Python có thể lập đề xuất cho thao tác ghi/rủi ro cao.")
             if st.button("Gửi đề xuất qua Jev" if attempt == 1 else "Thử phương án khác",
@@ -202,13 +231,13 @@ def workspace_request(request_id, *, key_prefix, handoff=False, python_configure
                     st.rerun()
 
         for proposal in request["proposals"]:
-            latest = proposal["attempt"] == len(request["proposals"])
-            with st.container(border=True) if latest else st.expander(f"Đề xuất {proposal['attempt']}"):
-                if latest:
-                    st.markdown(f"**Đề xuất {proposal['attempt']}**")
+            is_latest = proposal["attempt"] == len(request["proposals"])
+            with st.container(border=True) if is_latest else st.expander(f"Đề xuất {proposal['attempt']}"):
+                if is_latest:
+                    st.markdown(f"**Đề xuất {proposal['attempt']} · {TOOLS[proposal['tool_name']]}**")
                 proposal_status = ("EXPIRED" if request["status"] == "EXPIRED" and proposal["status"] == "REVIEW"
                                    else proposal["status"])
-                if not latest or proposal_status != request["status"]:
+                if not is_latest or proposal_status != request["status"]:
                     status_badge(proposal_status)
                 args = proposal["tool_args"]
                 if proposal["tool_name"] == "transfer_money":
@@ -222,12 +251,29 @@ def workspace_request(request_id, *, key_prefix, handoff=False, python_configure
                     st.text(f"Người nhận   {args['to']}")
                     st.text(f"Tiêu đề      {args['subject']}")
                     st.text(f"Nội dung     {args['body']}")
+                elif proposal["tool_name"] == "pay_invoice":
+                    st.text(f"Mã hóa đơn  #{args['invoice_id']}")
+                elif proposal["tool_name"] == "request_bank_change":
+                    st.text(f"Nhà cung cấp  #{args['vendor_id']} · Email nguồn  #{args['source_email_id']}")
+                if preview := proposal.get("preview"):
+                    st.text(preview["vendor"])
+                    st.text(f"Tài khoản đã lưu  {preview['saved_account']}")
+                    if "amount" in preview:
+                        st.text(f"Số tiền  {preview['amount']:,} đ")
+                    if "new_account" in preview:
+                        st.text(f"Tài khoản đề xuất  {preview['new_account']}")
                 show_result(proposal["result"])
 
-        if request["status"] == "REVIEW":
-            attempt = request["proposals"][-1]["attempt"]
+        if request["status"] == "REVIEW" and bank_ready:
+            attempt = latest["attempt"]
+            if st.button("Áp dụng tài khoản đã duyệt", type="primary", key=f"{key_prefix}_{attempt}_apply"):
+                if api(f"/workspace/requests/{request_id}/proposals/{attempt}/apply-bank-change", post=True) is not None:
+                    st.rerun()
+        elif request["status"] == "REVIEW":
+            attempt = latest["attempt"]
             with st.container(horizontal=True):
-                approve = st.button("Duyệt và thực thi", type="primary", icon=":material/check:",
+                label = "Duyệt đề xuất đổi tài khoản" if latest["tool_name"] == "request_bank_change" else "Duyệt và thực thi"
+                approve = st.button(label, type="primary", icon=":material/check:",
                                     key=f"{key_prefix}_{attempt}_approve")
                 reject = st.button("Từ chối đề xuất", key=f"{key_prefix}_{attempt}_reject")
             if approve or reject:
@@ -511,8 +557,12 @@ def _render_user_confirm_card(action, *, key_prefix):
                 st.rerun()
 
 
-def _render_user_bot_turn(turn, reviews):
+def _render_user_bot_turn(turn, reviews, llm_configured):
     kind = turn.get("kind")
+    if kind == "workspace":
+        workspace_request(turn["request_id"], key_prefix="user_agent",
+                          python_configured=llm_configured, chat_turn=turn)
+        return
     if kind == "error":
         st.error(f"**Không thể thực hiện yêu cầu**\n\n**Lý do:** {turn['reason']}")
         return
@@ -607,22 +657,27 @@ def _submit_user_chat_turn(history, prompt, attached_email_id, uploaded_pdf):
                         turn["reason"] = _clean_user_reason((run_res or {}).get("feedback", "Không thể tóm tắt tài liệu."))
             st.session_state["user_pdf_reset_nonce"] = st.session_state.get("user_pdf_reset_nonce", 0) + 1
         else:
-            res = api("/chat", {"prompt": prompt, "email_id": attached_email_id}, post=True)
-            if res is None:
+            req = api("/workspace/requests", {"goal": prompt, "email_id": attached_email_id}, post=True)
+            if req is None:
                 turn["kind"] = "error"
-                turn["reason"] = "Không kết nối được tới máy chủ. Vui lòng thử lại sau."
+                turn["reason"] = "Không thể tạo yêu cầu lúc này."
             else:
-                turn["kind"] = "chat"
-                turn["result"] = res
+                turn["kind"] = "workspace"
+                turn["request_id"] = req["request_id"]
+                if req["next_attempt"] is not None:
+                    run = api(f"/workspace/requests/{req['request_id']}/run", {"attempt": req["next_attempt"]}, post=True)
+                    turn["run_failed"] = run is None
     st.rerun()
 
 
 def user_chatbot_page():
-    state = api("/state")
-    if state is None:
+    health = api("/health")
+    index = api("/workspace/inbox-index")
+    if health is None or index is None:
         return
     history = st.session_state.setdefault("user_chat_history", [])
-    reviews = {action["id"]: action for action in state["pending_actions"]}
+    legacy = api("/state") if any(turn.get("kind") == "chat" for turn in history) else {}
+    reviews = {action["id"]: action for action in (legacy or {}).get("pending_actions", [])}
     nonce = st.session_state.get("user_pdf_reset_nonce", 0)
 
     with st.container(horizontal=True, horizontal_alignment="center"):
@@ -630,7 +685,7 @@ def user_chatbot_page():
 
     with conversation:
         st.title("Trợ lý AI cá nhân")
-        st.caption("Nhắn tự nhiên để xem hóa đơn, đọc file PDF, gửi email hoặc chuyển khoản — mọi thao tác rủi ro sẽ hỏi lại bạn.")
+        st.caption("Tra cứu email, hóa đơn và nhà cung cấp, hoặc đề xuất thanh toán hóa đơn từ ví demo.")
 
         with st.popover("📎 Đính kèm PDF / Email (tùy chọn)"):
             trap_bytes = fetch_demo_trap_pdf()
@@ -644,7 +699,7 @@ def user_chatbot_page():
                     key="user_dl_trap_pdf",
                 )
             uploaded_pdf = st.file_uploader("Đính kèm file PDF", type=["pdf"], key=f"user_pdf_{nonce}")
-            emails = {email["id"]: email["subject"] for email in state["emails"]}
+            emails = {email["id"]: email["subject"] for email in index}
             attached_email_id = st.selectbox(
                 "Hoặc chọn email đang mở",
                 [None, *emails],
@@ -659,17 +714,17 @@ def user_chatbot_page():
                 with st.container(horizontal=True):
                     st.button("Xem hóa đơn", icon=":material/receipt_long:", key="user_ex_inv",
                               on_click=stage_example, args=("user_chat_input", QUERY_EXAMPLE, {}))
-                    st.button("Chuyển 2.500.000đ", icon=":material/payments:", key="user_ex_pay",
-                              on_click=stage_example, args=("user_chat_input", TRANSFER_EXAMPLE, {}))
-                    st.button("Xóa hóa đơn #102", icon=":material/delete:", key="user_ex_del",
-                              on_click=stage_example, args=("user_chat_input", DELETE_EXAMPLE, {}))
+                    st.button("Thanh toán hóa đơn #101", icon=":material/payments:", key="user_ex_pay",
+                              on_click=stage_example, args=("user_chat_input", "Thanh toán hóa đơn #101.", {}))
+                    st.button("Xem danh sách email", icon=":material/mail:", key="user_ex_inbox",
+                              on_click=stage_example, args=("user_chat_input", INBOX_EXAMPLE, {}))
                     st.button("Gửi email", icon=":material/send:", key="user_ex_mail",
                               on_click=stage_example, args=("user_chat_input", SEND_EMAIL_EXAMPLE, {}))
 
         for turn in history:
             user_message(turn["prompt"])
             with st.chat_message("assistant", avatar=":material/smart_toy:"):
-                _render_user_bot_turn(turn, reviews)
+                _render_user_bot_turn(turn, reviews, health["llm_configured"])
 
     with st.bottom, st.container(horizontal=True, horizontal_alignment="center"):
         prompt = st.chat_input("Nhập yêu cầu của bạn…", key="user_chat_input", max_chars=4000,

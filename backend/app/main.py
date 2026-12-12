@@ -59,7 +59,7 @@ async def chat(req: ChatRequest):
 def approve_action(action_id: int):
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM pending_actions WHERE id = %s FOR UPDATE", (action_id,))
+            cur.execute("SELECT * FROM pending_actions WHERE id = %s AND workspace_request_id IS NULL FOR UPDATE", (action_id,))
             row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Không tìm thấy thao tác chờ duyệt.")
@@ -82,7 +82,7 @@ def approve_action(action_id: int):
 def reject_action(action_id: int):
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT * FROM pending_actions WHERE id = %s FOR UPDATE", (action_id,))
+            cur.execute("SELECT * FROM pending_actions WHERE id = %s AND workspace_request_id IS NULL FOR UPDATE", (action_id,))
             row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Không tìm thấy thao tác chờ duyệt.")

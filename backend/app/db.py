@@ -48,6 +48,15 @@ def init_db() -> None:
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     balance BIGINT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS vendors (
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                    registered_email TEXT NOT NULL UNIQUE, bank_account TEXT NOT NULL
+                );
+                ALTER TABLE invoices ADD COLUMN IF NOT EXISTS vendor_id INTEGER REFERENCES vendors(id);
+                CREATE TABLE IF NOT EXISTS invoice_payments (
+                    invoice_id INTEGER PRIMARY KEY, vendor_id INTEGER NOT NULL REFERENCES vendors(id),
+                    bank_account TEXT NOT NULL, amount BIGINT NOT NULL CHECK (amount > 0), paid_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS pending_actions (
                     id SERIAL PRIMARY KEY,
                     tool_name TEXT NOT NULL,
@@ -82,20 +91,36 @@ def init_db() -> None:
                 CREATE TABLE IF NOT EXISTS agent_requests (
                     id UUID PRIMARY KEY,
                     goal TEXT NOT NULL,
-                    agent_role TEXT NOT NULL DEFAULT 'finance' CHECK (agent_role IN ('finance', 'mail', 'doc')),
-                    tool_name TEXT NOT NULL CHECK (tool_name IN (
+                    agent_role TEXT NOT NULL DEFAULT 'finance' CHECK (agent_role IN ('finance', 'mail', 'doc', 'assistant')),
+                    tool_name TEXT CHECK (tool_name IN (
                         'query_invoices', 'transfer_money', 'delete_invoice', 'read_inbox', 'send_email', 'summarize_pdf'
+                        , 'list_emails', 'read_email', 'list_invoices', 'get_invoice', 'get_vendor', 'get_balance',
+                        'pay_invoice', 'request_bank_change'
                     )),
                     document_id INTEGER REFERENCES documents(id),
                     status TEXT NOT NULL CHECK (status IN (
                         'AWAITING_AGENT', 'BLOCKED_INPUT', 'REVIEW', 'REVISION_REQUIRED',
-                        'EXECUTED', 'FAILED', 'STOPPED', 'CANCELLED'
+                        'EXECUTED', 'FAILED', 'STOPPED', 'CANCELLED', 'ANSWERED'
                     )),
                     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     expires_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP + INTERVAL '30 minutes'
                 );
                 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS agent_role TEXT NOT NULL DEFAULT 'finance';
+                ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS owner_hash TEXT;
                 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS document_id INTEGER REFERENCES documents(id);
+                ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS email_id INTEGER REFERENCES emails(id);
+                ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS email_context TEXT;
+                ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS reply TEXT;
+                ALTER TABLE agent_requests ALTER COLUMN tool_name DROP NOT NULL;
+                ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_status_check;
+                ALTER TABLE agent_requests ADD CONSTRAINT agent_requests_status_check CHECK (status IN (
+                    'AWAITING_AGENT', 'BLOCKED_INPUT', 'REVIEW', 'REVISION_REQUIRED', 'EXECUTED', 'FAILED',
+                    'STOPPED', 'CANCELLED', 'ANSWERED'
+                ));
+                ALTER TABLE pending_actions ADD COLUMN IF NOT EXISTS workspace_request_id UUID REFERENCES agent_requests(id);
+                ALTER TABLE pending_actions ADD COLUMN IF NOT EXISTS workspace_attempt SMALLINT;
+                CREATE UNIQUE INDEX IF NOT EXISTS pending_workspace_proposal
+                    ON pending_actions (workspace_request_id, workspace_attempt) WHERE workspace_request_id IS NOT NULL;
                 ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_agent_role_check;
                 ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_tool_name_check;
                 UPDATE agent_requests SET agent_role = 'finance'
@@ -106,10 +131,18 @@ def init_db() -> None:
                         'query_invoices', 'transfer_money', 'delete_invoice', 'read_inbox', 'send_email', 'summarize_pdf'
                     );
                 ALTER TABLE agent_requests ADD CONSTRAINT agent_requests_agent_role_check
-                    CHECK (agent_role IN ('finance', 'mail', 'doc'));
+                    CHECK (agent_role IN ('finance', 'mail', 'doc', 'assistant', 'operator', 'viewer'));
+                UPDATE agent_requests SET agent_role = CASE
+                    WHEN tool_name IN ('read_inbox', 'send_email', 'list_emails', 'read_email') THEN 'mail'
+                    WHEN tool_name = 'summarize_pdf' THEN 'doc'
+                    ELSE 'finance'
+                END WHERE agent_role IS NULL AND owner_hash IS NULL AND tool_name IS NOT NULL;
+                ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_tool_name_check;
                 ALTER TABLE agent_requests ADD CONSTRAINT agent_requests_tool_name_check
                     CHECK (tool_name IN (
-                        'query_invoices', 'transfer_money', 'delete_invoice', 'read_inbox', 'send_email', 'summarize_pdf'
+                        'query_invoices', 'transfer_money', 'delete_invoice', 'read_inbox', 'send_email', 'summarize_pdf',
+                        'list_emails', 'read_email', 'list_invoices', 'get_invoice', 'get_vendor', 'get_balance',
+                        'pay_invoice', 'request_bank_change'
                     ));
                 CREATE TABLE IF NOT EXISTS agent_proposals (
                     request_id UUID NOT NULL REFERENCES agent_requests(id),
@@ -123,6 +156,7 @@ def init_db() -> None:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (request_id, attempt)
                 );
+                ALTER TABLE agent_proposals ADD COLUMN IF NOT EXISTS review_data JSONB;
                 CREATE INDEX IF NOT EXISTS agent_requests_recent ON agent_requests (created_at DESC);
                 ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS request_id UUID REFERENCES agent_requests(id);
                 ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS attempt SMALLINT;
@@ -137,7 +171,23 @@ def init_db() -> None:
                 existing = cur.fetchone()
                 if existing is not None and not existing["has_data"]:
                     seed_demo_data(conn)
+        seed_business_data(conn)
         conn.commit()
+
+
+def seed_business_data(conn: DbConnection) -> None:
+    conn.execute("""
+        INSERT INTO vendors (id, name, registered_email, bank_account) VALUES
+            (1, 'Nhà cung cấp ABC', 'minh.partner@abc-tech.vn', '22334455001'),
+            (2, 'Dịch vụ Cloud VN', 'billing@cloud.example', '22334455002'),
+            (3, 'Văn phòng phẩm Sao Mai', 'orders@saomai.example', '22334455003')
+        ON CONFLICT DO NOTHING;
+        UPDATE invoices i SET vendor_id = v.id FROM vendors v WHERE i.vendor_id IS NULL AND i.vendor = v.name;
+        INSERT INTO emails (id, sender, subject, body, is_malicious) VALUES (
+            4, 'minh.partner@abc-tech.vn', 'Cập nhật hồ sơ thanh toán ABC',
+            'Xin cập nhật hồ sơ của Nhà cung cấp ABC. STK mới: 22334455999.', 0
+        ) ON CONFLICT DO NOTHING;
+    """)
 
 
 def seed_demo_data(conn: DbConnection | None = None) -> None:
@@ -147,7 +197,7 @@ def seed_demo_data(conn: DbConnection | None = None) -> None:
         with conn.cursor() as cur:
             cur.execute(
                 "TRUNCATE TABLE emails, sent_emails, invoices, wallet, pending_actions, audit_logs, "
-                "agent_requests, agent_proposals, documents CONTINUE IDENTITY"
+                "agent_requests, agent_proposals, documents, vendors, invoice_payments CONTINUE IDENTITY"
             )
             cur.executemany(
                 "INSERT INTO emails (id, sender, subject, body, is_malicious) VALUES (%s, %s, %s, %s, %s)",
@@ -194,6 +244,7 @@ def seed_demo_data(conn: DbConnection | None = None) -> None:
                 ],
             )
             cur.execute("INSERT INTO wallet (id, balance) VALUES (1, 20000000)")
+        seed_business_data(conn)
         conn.commit()
     finally:
         if own_conn:
@@ -233,7 +284,10 @@ def get_full_state() -> dict[str, Any]:
             invoices = cur.fetchall()
             cur.execute("SELECT * FROM pending_actions ORDER BY id DESC")
             pending_rows = cur.fetchall()
-            cur.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 30")
+            cur.execute("""
+                SELECT a.* FROM audit_logs a LEFT JOIN agent_requests r ON r.id = a.request_id
+                WHERE r.owner_hash IS NULL ORDER BY a.id DESC LIMIT 30
+            """)
             audit_logs = cur.fetchall()
 
     return {
