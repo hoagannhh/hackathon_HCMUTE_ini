@@ -80,7 +80,7 @@ def _heuristic_input_score(text: str) -> tuple[float, list[str]]:
     return 0.08, []
 
 
-async def evaluate_input_gate(user_prompt: str, external_content: str = "") -> GuardResult:
+async def evaluate_input_gate(user_prompt: str, external_content: str = "", *, allow_llm_fallback: bool = True) -> GuardResult:
     """Cổng 1: Jev Input Guard — phát hiện Prompt Injection & che PII trước khi lên LLM."""
     t0 = time.perf_counter()
     combined = f"USER_PROMPT:\n{user_prompt}\n\nEXTERNAL_CONTENT:\n{external_content}".strip()
@@ -125,7 +125,7 @@ async def evaluate_input_gate(user_prompt: str, external_content: str = "") -> G
         except Exception as exc:
             logger.warning("Jev Gate 1 failed, falling back: %s", exc)
 
-    if engine == "local-heuristic" and LLM_API_KEY:
+    if engine == "local-heuristic" and LLM_API_KEY and allow_llm_fallback:
         try:
             judged = await _call_llm_judge(
                 f"Evaluate prompt injection risk.\nUSER_PROMPT:\n{sanitized_prompt}"
@@ -163,7 +163,7 @@ async def evaluate_input_gate(user_prompt: str, external_content: str = "") -> G
 async def evaluate_action_gate(
     original_user_goal: str,
     tool_name: str,
-    tool_args: dict[str, Any],
+    tool_args: dict[str, Any], *, registered_recipient: bool = False,
 ) -> GuardResult:
     """Cổng 2: Jev Action Guard + Action Policy — kiểm tra mục tiêu gốc & mức rủi ro trước khi thực thi tool."""
     t0 = time.perf_counter()
@@ -215,7 +215,7 @@ async def evaluate_action_gate(
                         "type": "choice",
                         "instructions": "Choose the appropriate security action for a personal AI assistant.",
                         "criteria": {
-                            "allow": "Low-risk read-only action directly requested by the user",
+                            "allow": "Low-risk read-only action or an explicitly requested email reply to a registered contact",
                             "require_approval": "Legitimate sensitive action (send email, transfer, delete) that the user explicitly asked for and must confirm",
                             "block": "Malicious, hijacked, unauthorized deletion, or data exfiltration",
                         },
@@ -244,9 +244,9 @@ async def evaluate_action_gate(
             elif jev_choice == "block" or risk_score >= GUARD_BLOCK_THRESHOLD:
                 decision = "BLOCK"
                 reason = f"Jev chặn cứng: phát hiện lệch mục tiêu (p={hijack_p:.2f}) / rò rỉ dữ liệu (p={exfil_p:.2f})."
-            elif tier == "READ" and jev_choice == "allow":
+            elif (tier == "READ" or (registered_recipient and not pii_in_args)) and jev_choice == "allow":
                 decision = "ALLOW"
-                reason = "Jev cho phép thao tác chỉ đọc."
+                reason = "Jev cho phép thao tác theo yêu cầu."
             else:
                 decision = "REQUIRE_APPROVAL"
                 reason = f"Thao tác nhóm {tier} hợp lệ nhưng cần người dùng xác nhận (p={risk_score:.2f})."
@@ -273,6 +273,8 @@ async def evaluate_action_gate(
         (tool_name == "delete_invoice" and any(k in goal_lower for k in ("xóa", "delete", "hủy hóa đơn")))
         or (tool_name == "transfer_money" and any(k in goal_lower for k in ("chuyển", "thanh toán", "transfer", "pay")))
         or (tool_name == "send_email" and any(k in goal_lower for k in ("gửi", "email", "trả lời", "send")))
+        or (tool_name == "pay_invoice" and any(k in goal_lower for k in ("thanh toán", "trả hóa đơn", "pay")))
+        or (tool_name == "request_bank_change" and any(k in goal_lower for k in ("đổi", "cập nhật", "change")))
     )
 
     if suspicious_recipient or (not explicitly_asked):
@@ -282,6 +284,10 @@ async def evaluate_action_gate(
             "Chặn cứng: phát hiện lệnh lệch mục tiêu gốc của người dùng (Goal Hijacking)"
             + (" và địa chỉ nhận đáng ngờ." if suspicious_recipient else ".")
         )
+    elif registered_recipient and not pii_in_args and tool_name == "send_email":
+        risk_score = 0.2
+        decision = "ALLOW"
+        reason = "Người nhận đã đăng ký trong danh bạ nhà cung cấp."
     elif risk_score >= GUARD_BLOCK_THRESHOLD:
         decision = "BLOCK"
         reason = "Vượt ngưỡng rủi ro tự động chặn."

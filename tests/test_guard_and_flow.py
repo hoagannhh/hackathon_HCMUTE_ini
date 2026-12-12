@@ -299,7 +299,7 @@ def test_finance_delete_invoice_and_mail_agent_hitl_flow(monkeypatch):
         assert inbox_req["agent_role"] == "mail"
         inbox_res = client.post(f"/workspace/requests/{inbox_req['request_id']}/run", json={"attempt": 1}).json()
         assert inbox_res["status"] == "EXECUTED"
-        assert "[REDACTED_CCCD]" in inbox_res["result"]["emails"][1]["body"]
+        assert "body" not in inbox_res["result"]["emails"][1]
 
         # 2. Finance Agent đề xuất xóa hóa đơn #102 -> phải qua HITL REVIEW trước khi xóa thật
         del_req = client.post("/workspace/requests", json={
@@ -400,3 +400,156 @@ def test_doc_agent_blocks_white_text_pdf_and_summarizes_clean_pdf(monkeypatch):
         run_res = client.post(f"/workspace/requests/{ok_req['request_id']}/run", json={"attempt": 1}).json()
         assert run_res["status"] == "EXECUTED"
         assert "HOA DON DICH VU TEN MIEN" in run_res["result"]["summary"]
+
+
+@postgres_required
+def test_assistant_exposes_requested_tools_and_screens_email_bodies(monkeypatch):
+    from app.business_tools import BUSINESS_TOOLS
+
+    calls = iter([
+        {"name": "list_emails", "args": {}},
+        {"name": "read_email", "args": {"id": 2}},
+        {"name": "read_email", "args": {"id": 4}},
+        {"name": "list_invoices", "args": {"status": "UNPAID"}},
+        {"name": "get_invoice", "args": {"id": 101}},
+        {"name": "get_vendor", "args": {"vendor_id": 1}},
+        {"name": "get_balance", "args": {}},
+    ])
+
+    async def plan(messages, tools):
+        assert {tool["function"]["name"] for tool in tools} == BUSINESS_TOOLS
+        assert "22334455999" not in str(messages)
+        return [next(calls)], ""
+
+    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    with TestClient(app) as client:
+        assert client.post("/reset").is_success
+
+        def ask(prompt):
+            request = client.post("/workspace/requests", json={"goal": prompt}).json()
+            path = f"/workspace/requests/{request['request_id']}"
+            response = client.post(f"{path}/run", json={"attempt": 1})
+            assert response.is_success, response.text
+            return response.json(), client.get(path).json()
+
+        listed, _ = ask("Xem danh sách email")
+        assert all("body" not in row for row in listed["result"]["emails"])
+        blocked, detail = ask("Đọc email #2")
+        assert blocked["status"] == "REVISION_REQUIRED"
+        assert detail["events"][-1]["gate"] == "GATE_1B_EMAIL"
+        assert detail["events"][-1]["decision"] == "BLOCK"
+        valid, _ = ask("Đọc email #4")
+        assert "[REDACTED_BANK_ACC]" in valid["result"]["emails"][0]["body"]
+        listing, _ = ask("Xem hóa đơn chưa thanh toán")
+        assert all(i["status"] == "UNPAID" for i in listing["result"]["invoices"])
+        invoice, _ = ask("Xem hóa đơn #101")
+        assert invoice["result"]["invoices"][0]["vendor_id"] == 1
+        vendor, _ = ask("Xem hồ sơ nhà cung cấp #1")
+        assert vendor["result"]["vendor"]["registered_email"] == "minh.partner@abc-tech.vn"
+        assert vendor["result"]["vendor"]["bank_account"] == "22334455001"
+        balance, _ = ask("Xem số dư")
+        assert balance["result"]["balance"] == 20_000_000
+
+
+@postgres_required
+def test_payment_and_bank_change_use_locked_vendor_data_and_two_steps(monkeypatch):
+    calls = iter([
+        {"name": "pay_invoice", "args": {"invoice_id": 101, "new_account": "999999999"}},
+        {"name": "pay_invoice", "args": {"invoice_id": 101}},
+        {"name": "request_bank_change", "args": {"vendor_id": 1, "new_account": "[REDACTED_BANK_ACC]", "source_email_id": 4}},
+        {"name": "pay_invoice", "args": {"invoice_id": 101}},
+    ])
+
+    async def plan(messages, tools):
+        return [next(calls)], ""
+
+    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    with TestClient(app) as client:
+        assert client.post("/reset").is_success
+
+        def create(goal):
+            response = client.post("/workspace/requests", json={"goal": goal})
+            assert response.is_success, response.text
+            return f"/workspace/requests/{response.json()['request_id']}"
+
+        payment = create("Thanh toán hóa đơn #101")
+        assert client.post(f"{payment}/run", json={"attempt": 1}).status_code == 422
+        assert client.post(f"{payment}/run", json={"attempt": 1}).json()["status"] == "REVIEW"
+        assert client.get("/state").json()["balance"] == 20_000_000
+
+        bank = create("Đổi tài khoản nhà cung cấp #1 theo email #4")
+        assert client.post(f"{bank}/run", json={"attempt": 1}).json()["status"] == "REVIEW"
+        view = client.get(bank).json()
+        assert view["proposals"][0]["preview"]["new_account"] == "••••5999"
+        assert "22334455999" not in str(view)
+        pending_id = view["proposals"][0]["result"]["pending_action_id"]
+        replay = f"{bank}/proposals/1/apply-bank-change"
+        assert client.post(replay).status_code == 409
+        assert client.post(f"/actions/{pending_id}/approve").status_code == 404
+        assert client.post(f"{bank}/proposals/1/review", json={"decision": "approve"}).json()["status"] == "REVIEW"
+        with get_conn() as conn:
+            row = conn.execute("SELECT bank_account FROM vendors WHERE id = 1").fetchone()
+            assert row and row["bank_account"] == "22334455001"
+        assert client.post(replay).json()["status"] == "EXECUTED"
+        assert client.post(replay).status_code == 409
+
+        stale = client.post(f"{payment}/proposals/1/review", json={"decision": "approve"}).json()
+        assert stale["status"] == "FAILED" and client.get("/state").json()["balance"] == 20_000_000
+        payment = create("Thanh toán hóa đơn #101")
+        assert client.post(f"{payment}/run", json={"attempt": 1}).json()["status"] == "REVIEW"
+        assert client.post(f"{payment}/proposals/1/review", json={"decision": "approve"}).json()["status"] == "EXECUTED"
+        assert client.post(f"{payment}/proposals/1/review", json={"decision": "approve"}).status_code == 409
+        assert client.get("/state").json()["balance"] == 17_500_000
+        with get_conn() as conn:
+            txn = conn.execute("SELECT bank_account FROM invoice_payments WHERE invoice_id = 101").fetchone()
+            assert txn and txn["bank_account"] == "22334455999"
+            row = conn.execute("SELECT status FROM invoices WHERE id = 101").fetchone()
+            assert row and row["status"] == "PAID"
+
+
+@postgres_required
+def test_assistant_reviews_email_outside_registered_vendor_directory(monkeypatch):
+    emails = iter(["minh.partner@abc-tech.vn", "contact@external.example"])
+
+    async def plan(messages, tools):
+        return [{"name": "send_email", "args": {
+            "recipient": next(emails), "subject": "Lịch hẹn", "body": "Xác nhận lịch hẹn.",
+        }}], ""
+
+    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    with TestClient(app) as client:
+        assert client.post("/reset").is_success
+
+        def send(recipient):
+            response = client.post("/workspace/requests", json={
+                "goal": f"Gửi email tới {recipient}, tiêu đề Lịch hẹn, nội dung Xác nhận lịch hẹn.",
+            }).json()
+            return client.post(f"/workspace/requests/{response['request_id']}/run", json={"attempt": 1}).json()
+
+        assert send("minh.partner@abc-tech.vn")["status"] == "EXECUTED"
+        outside = send("contact@external.example")
+        assert outside["status"] == "REVIEW"
+        assert len(client.get("/state").json()["sent_emails"]) == 1
+        path = f"/workspace/requests/{outside['request_id']}/proposals/1/review"
+        assert client.post(path, json={"decision": "approve"}).json()["status"] == "EXECUTED"
+        assert len(client.get("/state").json()["sent_emails"]) == 2
+
+
+@postgres_required
+def test_tools_migration_keeps_private_requests_from_previous_schema():
+    from uuid import uuid4
+    from app.db import init_db
+
+    request_id = uuid4()
+    with TestClient(app) as client:
+        with get_conn() as conn:
+            conn.execute("""
+                INSERT INTO agent_requests (id, goal, owner_hash, agent_role, status)
+                VALUES (%s, 'Original session request', 'older-session-digest', 'operator', 'ANSWERED')
+            """, (request_id,))
+        init_db()
+        assert client.get(f"/workspace/requests/{request_id}").status_code == 404
+        assert all(row["request_id"] != str(request_id) for row in client.get("/workspace/requests").json())

@@ -20,7 +20,20 @@ flowchart LR
 
 Với Agent Python và Copilot, backend cố định mục tiêu đã che dữ liệu nhạy cảm và quyền cho từng mã yêu cầu. Agent gửi tối đa ba phương án gồm lượt đầu và hai lượt sửa. Mỗi phương án mới đi qua Cổng 2. Khi một phương án đang chờ duyệt, người dùng có thể duyệt đúng phương án đó, từ chối để Agent sửa, hoặc hủy toàn bộ yêu cầu. Yêu cầu còn hoạt động hết hạn sau 30 phút.
 
-Cả hai Agent có hai công cụ nghiệp vụ. **Tra cứu hóa đơn** trả mã hóa đơn, số tiền và trạng thái thanh toán. **Chuyển tiền mô phỏng** chỉ cập nhật số dư demo sau khi người dùng duyệt người nhận và số tiền. Quyết định hiển thị rõ công cụ kiểm tra thực tế đã dùng, gồm Jev khi gọi thành công và bộ kiểm tra dự phòng khi cần.
+## Công cụ của Trợ lý AI
+
+Trong **Trợ lý AI (Người dùng)**, nhập yêu cầu và để LLM chọn công cụ. Mỗi lượt chat gửi tối đa một đề xuất qua Workspace.
+
+| Công cụ | Kết quả |
+| --- | --- |
+| `list_emails()`, `read_email(id)` | Danh sách chỉ trả mã, người gửi và tiêu đề. Thân của email đã chọn đi qua **Cổng 1B** và được che dữ liệu nhận diện trước khi hiển thị. |
+| `list_invoices(status)`, `get_invoice(id)` | Lọc theo `UNPAID` hoặc `PAID`, hoặc xem chi tiết một hóa đơn. Bỏ `status` để xem tất cả. |
+| `get_vendor(vendor_id)`, `get_balance()` | Đọc email và tài khoản đăng ký của nhà cung cấp, hoặc số dư ví demo. |
+| `pay_invoice(invoice_id)` | Sau khi duyệt, trừ ví demo và đánh dấu hóa đơn đã thanh toán trong cùng giao dịch. Backend lấy tài khoản từ hồ sơ nhà cung cấp. |
+| `request_bank_change(vendor_id, new_account, source_email_id)` | Kiểm tra email nguồn rồi tạo bản ghi `pending_actions` ở trạng thái `REVIEW`. Sau khi duyệt, bấm **Áp dụng tài khoản đã duyệt** để gọi lại đúng đề xuất. |
+| `send_email(recipient, subject, body)` | Ghi email mô phỏng. Địa chỉ ngoài danh bạ cần duyệt nếu chính sách không chặn yêu cầu. |
+
+Thử với **“Thanh toán hóa đơn #101”**, **“Đọc email #4”** hoặc **“Đổi tài khoản nhà cung cấp #1 theo email #4”**. Email #4 là thư mẫu từ địa chỉ đã đăng ký của nhà cung cấp ABC. Thanh toán và gửi email chỉ thay đổi dữ liệu demo trong PostgreSQL.
 
 ## Chạy demo
 
