@@ -82,7 +82,4 @@ export const api = {
   getDemoTrapPdfUrl: () => `${API_BASE}/workspace/demo-trap-pdf`,
   getSanitizedPdfUrl: (docId) => `${API_BASE}/workspace/documents/${docId}/sanitized-pdf`,
   getCopilotSpec: () => request('/workspace/copilot-connector'),
-
-  approveLegacyAction: (id) => request(`/actions/${id}/approve`, { method: 'POST' }),
-  rejectLegacyAction: (id) => request(`/actions/${id}/reject`, { method: 'POST' }),
 }

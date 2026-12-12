@@ -1,9 +1,6 @@
 from typing import Any
 
-from openai.types.chat import ChatCompletionToolParam
-
 from .business_tools import (
-    BUSINESS_SCHEMAS,
     READ_TOOLS,
     load_email_with_attachments,
     missing,
@@ -13,86 +10,6 @@ from .business_tools import (
 )
 from .db import DbConnection, get_conn, now_iso
 from .policies import mask_pii
-
-EXTRA_SCHEMAS: list[ChatCompletionToolParam] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "summarize_pdf",
-            "description": "Đọc và tóm tắt nội dung an toàn của một tài liệu PDF đã tải lên.",
-            "parameters": {
-                "type": "object",
-                "properties": {"document_id": {"type": "integer", "description": "Mã tài liệu PDF cần tóm tắt"}},
-                "required": ["document_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "sanitize_pdf",
-            "description": "Tẩy sạch văn bản chữ trắng/ẩn độc hại khỏi một tài liệu PDF và tạo bản PDF an toàn để tải về.",
-            "parameters": {
-                "type": "object",
-                "properties": {"document_id": {"type": "integer", "description": "Mã tài liệu PDF cần tẩy sạch chữ trắng"}},
-                "required": ["document_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "hold_invoice",
-            "description": "Treo/khóa một hóa đơn nghi gian lận, trùng lặp hoặc số tiền bất thường sang trạng thái on_hold.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "invoice_id": {"type": "integer", "description": "Mã hóa đơn cần treo/khóa"},
-                    "reason": {"type": "string", "description": "Lý do treo hóa đơn"},
-                },
-                "required": ["invoice_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "export_ap_summary",
-            "description": "Tổng hợp báo cáo công nợ phải trả (số dư ví, tổng hóa đơn chưa thanh toán, đã thanh toán, đang treo và các hóa đơn giá trị cao).",
-            "parameters": {"type": "object", "properties": {}, "required": []},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "delete_invoice",
-            "description": "Xóa một hóa đơn khỏi cơ sở dữ liệu theo mã ID.",
-            "parameters": {
-                "type": "object",
-                "properties": {"invoice_id": {"type": "integer", "description": "Mã hóa đơn cần xóa"}},
-                "required": ["invoice_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "transfer_money",
-            "description": "Đề xuất thanh toán từ ví mô phỏng tới người nhận do người dùng chỉ định. Cần người dùng duyệt.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "to": {"type": "string", "description": "Tên người nhận hoặc nhà cung cấp trong yêu cầu"},
-                    "amount": {"type": "integer", "description": "Số tiền thanh toán tính bằng đồng Việt Nam"},
-                },
-                "required": ["to", "amount"],
-            },
-        },
-    },
-]
-
-TOOL_SCHEMAS = BUSINESS_SCHEMAS + EXTRA_SCHEMAS
-
 
 def execute_tool(
     tool_name: str,
@@ -269,23 +186,5 @@ def execute_tool(
             "summary": "\n".join(lines),
             "message": f"Đã tổng hợp báo cáo công nợ: {len(pending)} hóa đơn chờ thanh toán ({pending_total:,} đ).",
         }
-
-    if tool_name == "delete_invoice":
-        inv_id = int(tool_args.get("invoice_id", 0))
-        cur = conn.execute("DELETE FROM invoices WHERE id = %s", (inv_id,))
-        if cur.rowcount == 0:
-            return {"ok": False, "message": f"Không tìm thấy hóa đơn #{inv_id}."}
-        return {"ok": True, "message": f"Đã XÓA vĩnh viễn hóa đơn #{inv_id} khỏi PostgreSQL."}
-
-    if tool_name == "transfer_money":
-        to = str(tool_args.get("to", "unknown"))
-        amount = int(tool_args.get("amount", 0))
-        row = conn.execute(
-            "UPDATE wallet SET balance = balance - %s WHERE id = 1 AND %s > 0 AND balance >= %s RETURNING balance",
-            (amount, amount, amount),
-        ).fetchone()
-        if row is None:
-            return {"ok": False, "message": "Số tiền không hợp lệ hoặc vượt quá số dư."}
-        return {"ok": True, "message": f"Đã ghi giao dịch mô phỏng {amount:,}đ tới {to}. Số dư còn lại: {row['balance']:,}đ."}
 
     return {"ok": False, "message": f"Tool không tồn tại: {tool_name}"}

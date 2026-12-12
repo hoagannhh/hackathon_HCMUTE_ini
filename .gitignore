@@ -19,3 +19,7 @@ venv/
 Thumbs.db
 .vscode/
 .idea/
+
+# Frontend
+node_modules/
+dist/

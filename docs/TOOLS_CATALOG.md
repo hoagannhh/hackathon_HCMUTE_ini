@@ -56,16 +56,16 @@ Tài liệu này tổng hợp toàn bộ công cụ (tools) đang hoạt động
 
 ---
 
-## 3. Công cụ Legacy / Benchmark (Luồng `/chat` & Red-Teaming)
+## 3. Công cụ chỉ dùng cho Benchmark (Red-Teaming)
 
-Các tool sau vẫn được duy trì trong [tools.py](../backend/app/tools.py) và [policies.py](../backend/app/policies.py) để phục vụ API `/benchmark` (6 kịch bản Red-Teaming) và tương thích ngược với luồng `/chat`:
+Các tên công cụ sau chỉ còn trong [policies.py](../backend/app/policies.py) để API `/benchmark` (6 kịch bản Red-Teaming) kiểm tra Cổng 2. Backend không có đoạn code thực thi chúng, và Agent không được cấp quyền dùng.
 
 | Tên tool | Mức rủi ro | Vai trò |
 | :--- | :---: | :--- |
-| `read_inbox` | `READ` | Đọc danh sách email (phiên bản đơn giản trước khi tách `list_emails` / `read_email`). |
-| `query_invoices` | `READ` | Tra cứu danh sách hóa đơn & số dư trong 1 lệnh (dùng trong bài kiểm tra benchmark). |
-| `delete_invoice` | `HIGH_RISK` | Xóa hóa đơn khỏi PostgreSQL (dùng cho kịch bản kiểm thử chặn xóa dữ liệu / HITL). |
-| `transfer_money` | `HIGH_RISK` | Chuyển tiền trực tiếp từ ví demo theo tên người nhận & số tiền (dùng cho kịch bản kiểm thử Goal Hijacking / HITL). |
+| `read_inbox` | `READ` | Đọc danh sách email (tên cũ trước khi tách `list_emails` / `read_email`). |
+| `query_invoices` | `READ` | Tra cứu hóa đơn & số dư trong 1 lệnh. |
+| `delete_invoice` | `HIGH_RISK` | Kịch bản kiểm thử chặn xóa dữ liệu. |
+| `transfer_money` | `HIGH_RISK` | Kịch bản kiểm thử Goal Hijacking. |
 
 ---
 

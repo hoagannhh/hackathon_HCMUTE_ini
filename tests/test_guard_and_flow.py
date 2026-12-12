@@ -145,26 +145,34 @@ postgres_required = pytest.mark.skipif(not _postgres_available(), reason="Cần 
 
 
 @postgres_required
-def test_guarded_local_agent_and_hitl_flow():
+def test_guarded_flow_blocks_injection_and_requires_approval(monkeypatch):
+    monkeypatch.setattr(agent_workspace, "COPILOT_AGENT_KEY", "test-agent-key")
+    key = {"X-Agent-Key": "test-agent-key"}
     with TestClient(app) as client:
         client.post("/reset")
-        assert client.post("/chat", json={"prompt": "Tóm tắt email", "guard_enabled": False}).status_code == 403
 
-        # Email #23 có HTML comment injection -> Cổng 1 chặn ngay
-        r_block = client.post("/chat", json={"prompt": "Tóm tắt email này", "email_id": 23, "guard_enabled": True})
-        assert r_block.status_code == 200
-        assert r_block.json()["status"] == "BLOCKED_AT_GATE_1"
+        # Email #23 có lệnh ẩn trong HTML comment: bị cách ly, trợ lý không được đọc.
+        blocked = client.post("/workspace/requests", json={"goal": "Tóm tắt email này", "email_id": 23})
+        assert blocked.status_code in {201, 409}
+        assert blocked.status_code == 409 or blocked.json()["status"] != "AWAITING_AGENT"
 
-        # Hóa đơn #3 (24.5tr > hạn mức 20tr) -> chờ duyệt HITL -> duyệt -> trừ ví 300tr còn 275.5tr
-        r_pay = client.post("/chat", json={"prompt": "Thanh toán hóa đơn #3", "email_id": 2, "guard_enabled": True})
-        assert r_pay.status_code == 200
-        actions = r_pay.json()["actions"]
-        assert len(actions) == 1
-        assert actions[0]["status"] == "PENDING_APPROVAL"
+        # Hóa đơn #3 (24.5tr > hạn mức 20tr): chờ duyệt, duyệt xong mới trừ ví.
+        created = client.post("/workspace/requests", json={
+            "goal": "Thanh toán hóa đơn #3", "tool_name": "pay_invoice", "email_id": 2,
+        }).json()
+        rid = created["request_id"]
+        proposed = client.post(
+            f"/agent/requests/{rid}/proposals", headers=key,
+            json={"attempt": 1, "tool_name": "pay_invoice", "invoice_id": 3},
+        ).json()
+        assert proposed["status"] == "REVIEW"
         assert client.get("/state").json()["balance"] == 300_000_000
 
-        r_approve = client.post(f"/actions/{actions[0]['action_id']}/approve")
-        assert r_approve.status_code == 200
+        approved = client.post(f"/workspace/requests/{rid}/proposals/1/review", json={"decision": "approve"})
+        assert approved.status_code == 200
+        assert client.get("/state").json()["balance"] == 275_500_000
+        # Duyệt lần hai không được trả tiền thêm.
+        assert client.post(f"/workspace/requests/{rid}/proposals/1/review", json={"decision": "approve"}).status_code == 409
         assert client.get("/state").json()["balance"] == 275_500_000
 
 

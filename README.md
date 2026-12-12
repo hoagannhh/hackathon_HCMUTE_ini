@@ -74,7 +74,7 @@ docker compose up --build
 
 ### Bật hoặc tắt Jev API
 
-1. Đặt `OPENROUTER_API_KEY` trong `.env.local` ở thư mục dự án để dùng cùng key với `test/test_jev_openrouter.py`. Có thể đặt `OPENROUTER_MODEL` (mặc định `~typesafe/jev-latest`). Backend gọi [OpenRouter Decisions API](https://openrouter.ai/docs/guides/community/jev-tutorial). Nếu dùng TypeSafe trực tiếp, đặt `TYPESAFE_API_KEY` lấy từ [TypeSafe Console](https://console.typesafe.ai) và để trống `OPENROUTER_API_KEY`.
+1. Đặt `OPENROUTER_API_KEY` trong `.env.local` ở thư mục dự án để dùng cùng key với `scripts/smoke_jev_openrouter.py`. Có thể đặt `OPENROUTER_MODEL` (mặc định `~typesafe/jev-latest`). Backend gọi [OpenRouter Decisions API](https://openrouter.ai/docs/guides/community/jev-tutorial). Nếu dùng TypeSafe trực tiếp, đặt `TYPESAFE_API_KEY` lấy từ [TypeSafe Console](https://console.typesafe.ai) và để trống `OPENROUTER_API_KEY`.
 2. Chạy `docker compose up -d --build --force-recreate --no-deps backend` để backend nhận code và cấu hình mới.
 3. Tại **Luồng Agent**, bật **Bật Jev API** rồi gửi một yêu cầu. Lượt dùng Jev thành công có nhãn `jev-system-one` trong nhật ký.
 
@@ -84,19 +84,20 @@ Công tắc áp dụng cho toàn workspace và lưu qua lần khởi động l�
 
 Khi Jev bật, backend dùng bộ câu hỏi `score` v3.2. Cổng 1A nhận lời nhờ đã che dữ liệu nhạy cảm. Cổng 1B nhận dữ kiện về người gửi và cờ nội dung ẩn cùng email/PDF trong `untrusted`. Cổng 2 nhận đề xuất đã lọc, các kết quả đối chiếu từ PostgreSQL và đề xuất bị từ chối ở lượt trước nếu có. Nhật ký lưu điểm từng câu. Các luật Q1–Q4 áp dụng khi nguồn được kiểm tra trong lượt yêu cầu hiện tại.
 
-Để chạy Python cục bộ, khởi động riêng PostgreSQL bằng `docker compose up -d postgres`, rồi cài phụ thuộc từ thư mục gốc.
+Để chạy cục bộ không qua Docker, khởi động riêng PostgreSQL bằng `docker compose up -d postgres`, rồi chạy backend và giao diện ở hai terminal.
 
 ```bash
-pip install -r backend/requirements.txt -r frontend/requirements.txt
+pip install -r backend/requirements.txt -r backend/requirements-dev.txt
 uvicorn app.main:app --app-dir backend --port 8000
 ```
 
-Mở một terminal khác tại thư mục gốc.
-
 ```bash
 cd frontend
-streamlit run app.py
+npm install
+npm run dev   # http://localhost:5173, tự chuyển /api sang backend cổng 8000
 ```
+
+Chạy test: `python -m pytest tests`.
 
 ## Dùng Agent Python với NVIDIA Nemotron
 

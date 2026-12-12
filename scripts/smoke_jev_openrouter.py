@@ -2,7 +2,7 @@
 
 Cài thư viện: python -m pip install httpx python-dotenv
 Thêm vào .env: OPENROUTER_API_KEY=your_openrouter_api_key
-Chạy từ thư mục gốc: python test/test_jev_openrouter.py
+Chạy từ thư mục gốc: python scripts/smoke_jev_openrouter.py
 
 Tài liệu: https://openrouter.ai/docs/guides/community/jev-tutorial
 """

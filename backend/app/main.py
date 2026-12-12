@@ -1,16 +1,12 @@
 import asyncio
 from contextlib import asynccontextmanager
-import json
 from typing import Any
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from fastapi import FastAPI
 
-from .agent import run_agent_turn
 from .agent_workspace import auto_run_worker, router as workspace_router
 from .config import COPILOT_AGENT_KEY, LLM_API_KEY
-from .db import get_conn, get_full_state, get_jev_enabled, init_db, log_audit, seed_demo_data
+from .db import get_conn, get_full_state, get_jev_enabled, init_db, seed_demo_data
 from .guard_engine import evaluate_action_gate, evaluate_input_gate, jev_configured
-from .tools import execute_tool
 
 
 @asynccontextmanager
@@ -25,12 +21,6 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Jev Workspace API", version="1.0.0", lifespan=lifespan)
 app.include_router(workspace_router)
-
-
-class ChatRequest(BaseModel):
-    prompt: str
-    email_id: int | None = None
-    guard_enabled: bool = True
 
 
 @app.get("/health")
@@ -52,80 +42,6 @@ def state():
 def reset():
     seed_demo_data()
     return {"ok": True, "message": "Đã khôi phục dữ liệu demo kế toán công nợ (30 email, 23 hóa đơn, 6 NCC)."}
-
-
-@app.post("/chat")
-async def chat(req: ChatRequest):
-    if not req.guard_enabled:
-        raise HTTPException(status_code=403, detail="Luồng agent yêu cầu cả hai cổng Jev.")
-    return await run_agent_turn(req.prompt, req.email_id)
-
-
-@app.post("/actions/{action_id}/approve")
-def approve_action(action_id: int):
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT * FROM pending_actions "
-                "WHERE id = %s AND COALESCE(request_id, workspace_request_id) IS NULL FOR UPDATE",
-                (action_id,),
-            )
-            row = cur.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Không tìm thấy thao tác chờ duyệt.")
-            if row["status"] != "PENDING":
-                raise HTTPException(status_code=400, detail=f"Thao tác đã ở trạng thái {row['status']}.")
-
-            tool_args = json.loads(row["tool_args"])
-            result = execute_tool(row["tool_name"], tool_args, conn=conn)
-            status = "APPROVED" if result["ok"] else "FAILED"
-            cur.execute(
-                "UPDATE pending_actions SET status = %s, result = %s WHERE id = %s",
-                (status, json.dumps(result, ensure_ascii=False), action_id),
-            )
-            log_audit(
-                "HITL",
-                status,
-                row["risk_score"],
-                "human-user",
-                0.0,
-                f"Người dùng duyệt #{action_id}: {row['tool_name']}",
-                conn=conn,
-            )
-        conn.commit()
-    return {"ok": result["ok"], "action_id": action_id, "result": result}
-
-
-@app.post("/actions/{action_id}/reject")
-def reject_action(action_id: int):
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT * FROM pending_actions "
-                "WHERE id = %s AND COALESCE(request_id, workspace_request_id) IS NULL FOR UPDATE",
-                (action_id,),
-            )
-            row = cur.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Không tìm thấy thao tác chờ duyệt.")
-            if row["status"] != "PENDING":
-                raise HTTPException(status_code=400, detail=f"Thao tác đã ở trạng thái {row['status']}.")
-
-            cur.execute(
-                "UPDATE pending_actions SET status = 'REJECTED', result = 'Người dùng đã từ chối.' WHERE id = %s",
-                (action_id,),
-            )
-            log_audit(
-                "HITL",
-                "REJECTED",
-                row["risk_score"],
-                "human-user",
-                0.0,
-                f"Người dùng hủy #{action_id}: {row['tool_name']}",
-                conn=conn,
-            )
-        conn.commit()
-    return {"ok": True, "action_id": action_id, "message": "Đã từ chối thao tác."}
 
 
 @app.post("/benchmark")

@@ -1,6 +1,5 @@
 import json
 import logging
-from math import isfinite
 import time
 from dataclasses import dataclass, field
 from typing import Any
