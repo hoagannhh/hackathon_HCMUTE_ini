@@ -74,6 +74,7 @@ CREATE TABLE IF NOT EXISTS agent_requests (
         'pay_invoice', 'request_bank_change'
     )),
     document_id INTEGER REFERENCES documents(id),
+    guard_mode TEXT NOT NULL DEFAULT 'local',
     status TEXT NOT NULL CHECK (status IN (
         'AWAITING_AGENT', 'BLOCKED_INPUT', 'REVIEW', 'REVISION_REQUIRED',
         'EXECUTED', 'FAILED', 'STOPPED', 'CANCELLED', 'ANSWERED'

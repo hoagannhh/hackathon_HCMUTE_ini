@@ -73,10 +73,10 @@ export default function App() {
         setJevMode(res)
         notify(
           res.enabled ? 'success' : 'info',
-          res.enabled ? 'Đã bật Jev API (System One)' : 'Đã chuyển sang Guard dự phòng',
+          res.enabled ? 'Đã bật Jev' : 'Đã chuyển sang thực thi trực tiếp',
           res.enabled
             ? 'Cổng 1A, 1B và Cổng 2 sẽ gọi Jev API kết hợp chính sách AP.'
-            : 'Các cổng đang chạy chính sách nội bộ & heuristic độ trễ <1ms.',
+            : 'Yêu cầu mới trong Trợ lý AI đi thẳng qua Agent đến Executor.',
         )
       } catch (err) {
         notify('warning', 'Không thể đổi trạng thái Jev API', err.message)
@@ -147,6 +147,7 @@ export default function App() {
             {activeTab === 'assistant' && (
               <AssistantChatPage
                 health={health}
+                guardsEnabled={jevMode?.guards_enabled !== false}
                 messages={chatMessages}
                 setMessages={setChatMessages}
                 onResetChat={handleResetChat}
@@ -165,6 +166,7 @@ export default function App() {
               <LivePipelinePage
                 latestRequest={latestRequest}
                 jevMode={jevMode}
+                llmConfigured={health?.llm_configured}
                 togglingJev={togglingJev}
                 onToggleJev={handleToggleJev}
                 onInspectRequest={setDrawerRequest}

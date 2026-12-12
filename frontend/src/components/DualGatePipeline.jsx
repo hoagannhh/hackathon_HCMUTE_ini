@@ -9,7 +9,7 @@ import {
   UserCheck,
 } from 'lucide-react'
 
-function deriveStages(request, isRunning = false) {
+function deriveStages(request, isRunning, guarding) {
   const events = request?.events || []
   const status = request?.status || null
 
@@ -94,7 +94,7 @@ function deriveStages(request, isRunning = false) {
     },
     {
       id: 'executor',
-      title: g2Review && !exec ? 'HITL · Chờ duyệt' : 'HITL / Executor DB',
+      title: !guarding ? 'Thực thi' : g2Review && !exec ? 'HITL · Chờ duyệt' : 'HITL / Executor DB',
       subtitle: failed ? 'Thực thi thất bại' : stopped ? 'Chưa thực thi' : exec ? 'PostgreSQL đã thực thi' : g2Review ? 'Cần con người xác nhận' : 'PostgreSQL',
       icon: failed ? ShieldAlert : g2Review ? UserCheck : exec && !stopped ? CheckCircle2 : Database,
       state:
@@ -115,7 +115,7 @@ function deriveStages(request, isRunning = false) {
         hitl?.detail ||
         (g2Review ? 'Tạm dừng chờ người dùng xác nhận' : status === 'ANSWERED' ? 'Agent đã trả lời trực tiếp' : 'Chỉ chạy khi hợp lệ'),
     },
-  ]
+  ].filter((stage) => guarding || !['gate1', 'gate2'].includes(stage.id))
 }
 
 const STATE_STYLES = {
@@ -163,8 +163,9 @@ const STATE_STYLES = {
   },
 }
 
-export default function DualGatePipeline({ request, isRunning = false, compact = false }) {
-  const stages = deriveStages(request, isRunning)
+export default function DualGatePipeline({ request, isRunning = false, compact = false, guardsEnabled = true }) {
+  const guarding = request?.guard_mode ? request.guard_mode !== 'direct' : guardsEnabled
+  const stages = deriveStages(request, isRunning, guarding)
 
   return (
     <div className={`rounded-2xl border border-[#D6E2DF] bg-white ${compact ? 'p-3.5' : 'p-5'} shadow-xs`}>
@@ -172,7 +173,7 @@ export default function DualGatePipeline({ request, isRunning = false, compact =
         <div className="flex items-center gap-2">
           <span className="inline-flex h-2 w-2 rounded-full bg-[#11594F]" />
           <h3 className="text-xs font-bold uppercase tracking-wider text-[#152B2A]">
-            Luồng bảo vệ Dual-Gate Trực tiếp
+            {guarding ? 'Luồng bảo vệ Dual-Gate' : 'Luồng thực thi trực tiếp'}
           </h3>
         </div>
         {request?.request_id && (
@@ -182,7 +183,9 @@ export default function DualGatePipeline({ request, isRunning = false, compact =
         )}
       </div>
 
-      <div className="grid grid-cols-1 gap-2.5 xl:grid-cols-[1fr_auto_1fr_auto_1fr_auto_1fr_auto_1fr] xl:items-stretch">
+      <div className={`grid grid-cols-1 gap-2.5 xl:items-stretch ${guarding
+        ? 'xl:grid-cols-[1fr_auto_1fr_auto_1fr_auto_1fr_auto_1fr]'
+        : 'xl:grid-cols-[1fr_auto_1fr_auto_1fr]'}`}>
         {stages.map((stage, idx) => {
           const Icon = stage.icon
           const style = STATE_STYLES[stage.state] || STATE_STYLES.idle

@@ -28,6 +28,7 @@ function summarizeRun(req) {
 export default function LivePipelinePage({
   latestRequest,
   jevMode,
+  llmConfigured,
   togglingJev = false,
   onToggleJev,
   onInspectRequest,
@@ -114,7 +115,7 @@ export default function LivePipelinePage({
                 onClick={() => onToggleJev?.(!jevMode.enabled)}
                 title={
                   jevMode.configured
-                    ? 'Bật/tắt gọi Jev API cho toàn workspace'
+                    ? 'Bật hoặc tắt hai cổng cho các yêu cầu mới trong Trợ lý AI'
                     : 'Cần cấu hình OPENROUTER_API_KEY hoặc TYPESAFE_API_KEY trong .env'
                 }
                 className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
@@ -178,6 +179,7 @@ export default function LivePipelinePage({
         <InboxScanPanel
           {...inboxScan}
           jevMode={jevMode}
+          llmConfigured={llmConfigured}
           togglingJev={togglingJev}
           onInspect={async (id) => {
             try {
@@ -188,7 +190,7 @@ export default function LivePipelinePage({
           }}
         />
 
-        <DualGatePipeline request={detail} isRunning={false} />
+        <DualGatePipeline request={detail} guardsEnabled={jevMode?.guards_enabled !== false} />
 
         {/* Optional Side-by-Side Run Comparison (matches backend /workspace/jev before & after) */}
         {showCompare && (

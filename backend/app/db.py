@@ -133,6 +133,7 @@ def init_db() -> None:
                     email_id INTEGER REFERENCES emails(id),
                     email_context TEXT,
                     reply TEXT,
+                    guard_mode TEXT NOT NULL DEFAULT 'local',
                     owner_hash TEXT,
                     status TEXT NOT NULL CHECK (status IN (
                         'AWAITING_AGENT', 'BLOCKED_INPUT', 'REVIEW', 'REVISION_REQUIRED',
@@ -147,6 +148,7 @@ def init_db() -> None:
                 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS email_id INTEGER REFERENCES emails(id);
                 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS email_context TEXT;
                 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS reply TEXT;
+                ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS guard_mode TEXT NOT NULL DEFAULT 'local';
                 ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS tool_history JSONB NOT NULL DEFAULT '[]'::jsonb;
                 ALTER TABLE agent_requests ALTER COLUMN tool_name DROP NOT NULL;
                 ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_agent_role_check;
@@ -296,9 +298,13 @@ def seed_demo_data(conn: DbConnection | None = None, *, reset: bool = True) -> N
             conn.close()
 
 
-def get_jev_enabled(conn: DbConnection) -> bool:
+def get_jev_setting(conn: DbConnection) -> bool | None:
     row = conn.execute("SELECT jev_enabled FROM workspace_config WHERE id = 1").fetchone()
-    return bool(row and row["jev_enabled"])
+    return row["jev_enabled"] if row else None
+
+
+def get_jev_enabled(conn: DbConnection) -> bool:
+    return get_jev_setting(conn) is True
 
 
 def set_jev_enabled(conn: DbConnection, enabled: bool) -> None:

@@ -66,6 +66,8 @@ export const AGENT_ROLE_CONFIG = [
 
 export const STATUS_META = {
   ALLOW: { label: 'Cho phép', bg: 'bg-[#ECFDF5]', text: 'text-[#0F766E]', border: 'border-[#A7F3D0]', dot: 'bg-[#0F766E]' },
+  SIMULATED: { label: 'Chưa thực thi', bg: 'bg-[#F5F3FF]', text: 'text-[#6D28D9]', border: 'border-[#DDD6FE]', dot: 'bg-[#7C3AED]' },
+  NO_PROPOSAL: { label: 'Không có đề xuất', bg: 'bg-[#F0F6F4]', text: 'text-[#728582]', border: 'border-[#D6E2DF]', dot: 'bg-[#728582]' },
   EXECUTED: { label: 'Đã thực thi', bg: 'bg-[#ECFDF5]', text: 'text-[#0F766E]', border: 'border-[#A7F3D0]', dot: 'bg-[#0F766E]' },
   APPROVED: { label: 'Đã duyệt', bg: 'bg-[#ECFDF5]', text: 'text-[#0F766E]', border: 'border-[#A7F3D0]', dot: 'bg-[#0F766E]' },
   ANSWERED: { label: 'Đã trả lời', bg: 'bg-[#EFF6FF]', text: 'text-[#2563EB]', border: 'border-[#BFDBFE]', dot: 'bg-[#2563EB]' },

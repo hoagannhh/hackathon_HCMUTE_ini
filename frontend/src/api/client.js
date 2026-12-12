@@ -43,6 +43,10 @@ export const api = {
   runBenchmark: () => request('/benchmark', { method: 'POST' }),
 
   getInboxIndex: () => request('/workspace/inbox-index'),
+  simulatePaymentEmail: (id, ledger) => request(`/workspace/demo/payment/${id}`, {
+    method: 'POST',
+    body: JSON.stringify(ledger),
+  }),
   getLessons: () => request('/workspace/lessons'),
   getDocuments: () => request('/workspace/documents'),
   getRequests: () => request('/workspace/requests'),

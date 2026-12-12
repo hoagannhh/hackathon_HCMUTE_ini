@@ -57,6 +57,7 @@ export default function Sidebar({
 }) {
   const jevConfigured = Boolean(jevMode?.configured ?? health?.jev_configured)
   const jevActive = Boolean(jevMode ? jevMode.enabled : health?.jev_configured)
+  const direct = jevMode?.guards_enabled === false
 
   return (
     <aside className="flex w-full shrink-0 flex-col border-b border-[#D6E2DF] bg-[#F3F8F7] px-3 py-3 md:h-full md:w-[220px] md:border-r md:border-b-0 md:px-4 md:py-5 xl:w-[clamp(248px,17vw,328px)]">
@@ -87,11 +88,11 @@ export default function Sidebar({
             <span className="relative inline-flex h-2 w-2 rounded-full bg-[#0F766E]" />
           </span>
           <span className="text-xs font-semibold text-[#0F766E]">
-            {health?.ok ? (jevActive ? 'Jev API đang bật' : 'Guard dự phòng') : health ? 'Mất kết nối' : 'Đang kết nối'}
+            {health?.ok ? (jevActive ? 'Jev API đang bật' : direct ? 'Thực thi trực tiếp' : 'Guard dự phòng') : health ? 'Mất kết nối' : 'Đang kết nối'}
           </span>
         </div>
         <span className="font-mono-tech text-[10px] font-semibold text-[#11594F]">
-          DUAL-GATE
+          {direct ? 'JEV TẮT' : 'DUAL-GATE'}
         </span>
       </div>
 
@@ -190,7 +191,7 @@ export default function Sidebar({
                 type="button"
                 disabled={togglingJev}
                 onClick={() => onToggleJev(!jevActive)}
-                title={jevActive ? 'Bấm để chuyển sang Local Policy' : 'Bấm để bật Jev API'}
+                title={jevActive ? 'Tắt Jev và chuyển sang thực thi trực tiếp' : 'Bật Jev API'}
                 className={`font-mono-tech inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold transition ${
                   jevActive
                     ? 'bg-[#ECFDF5] text-[#0F766E] ring-1 ring-[#A7F3D0] hover:bg-[#D1FAE5]'
@@ -202,11 +203,11 @@ export default function Sidebar({
                     jevActive ? 'bg-[#0F766E]' : 'bg-[#D97706]'
                   }`}
                 />
-                {jevActive ? 'Live' : 'Local Policy'}
+                {jevActive ? 'Đang bật' : direct ? 'Đã tắt' : 'Local Policy'}
               </button>
             ) : (
               <span className="font-mono-tech rounded-full bg-[#FFFBEB] px-2 py-0.5 text-[10px] font-medium text-[#D97706]">
-                Local Policy
+                {direct ? 'Đã tắt' : 'Local Policy'}
               </span>
             )}
           </div>

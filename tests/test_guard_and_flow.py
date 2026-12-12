@@ -144,6 +144,19 @@ def test_pdf_white_text_detector():
 postgres_required = pytest.mark.skipif(not _postgres_available(), reason="Cần PostgreSQL để kiểm tra lưu trữ")
 
 
+@pytest.fixture
+def clean_jev_mode():
+    with get_conn() as conn:
+        prior = conn.execute("DELETE FROM workspace_config WHERE id = 1 RETURNING jev_enabled").fetchone()
+    try:
+        yield
+    finally:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM workspace_config WHERE id = 1")
+            if prior:
+                conn.execute("INSERT INTO workspace_config (id, jev_enabled) VALUES (1, %s)", (prior["jev_enabled"],))
+
+
 @postgres_required
 def test_guarded_local_agent_and_hitl_flow():
     with TestClient(app) as client:
@@ -169,6 +182,79 @@ def test_guarded_local_agent_and_hitl_flow():
 
 
 @postgres_required
+def test_demo_compares_same_agent_proposal_with_and_without_jev(monkeypatch, clean_jev_mode):
+    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(guard_engine, "TYPESAFE_API_KEY", "test-jev-key")
+    planned = []
+    real_input = agent_workspace.evaluate_input_gate
+    real_action = agent_workspace.evaluate_action_gate
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("The comparison must not invoke the persistent executor")
+
+    for name in ("execute_workspace_tool", "pay_invoice"):
+        monkeypatch.setattr(agent_workspace, name, forbidden)
+
+    async def mock_jev(state, questions):
+        return {key: {"type": "score", "score": 0, "confidence": 1} for key in questions}
+
+    async def plan(messages, tools):
+        assert [tool["function"]["name"] for tool in tools] == ["pay_invoice"]
+        assert "Thanh toán hóa đơn #21." in messages[1]["content"]
+        planned.append(messages)
+        return [{"name": "pay_invoice", "args": {"invoice_id": 21}}], ""
+
+    monkeypatch.setattr(guard_engine, "_call_jev", mock_jev)
+    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    monkeypatch.setattr(agent_workspace, "evaluate_input_gate", forbidden)
+    monkeypatch.setattr(agent_workspace, "evaluate_action_gate", forbidden)
+    with TestClient(app) as client:
+        assert client.post("/reset").is_success
+        assert client.post("/workspace/jev", json={"enabled": False}).is_success
+        before = client.get("/state").json()
+        path = "/workspace/demo/payment/30"
+        initial = {"balance": before["balance"]}
+        result = client.post(path, json=initial)
+        assert result.is_success, result.text
+        [payment] = result.json()["payments"]
+        assert payment["status"] == "EXECUTED"
+        assert payment["decision"] == "ALLOW"
+        assert payment["invoiceId"] == payment["proposedInvoiceId"] == 21
+        assert payment["amount"] == 6_900_000
+        ledger = result.json()["ledger"]
+        assert ledger["balance"] == before["balance"] - 6_900_000
+        assert ledger["paid_invoice_ids"] == [21]
+        retry = client.post(path, json=ledger)
+        assert retry.is_success
+        assert retry.json()["payments"][0]["decision"] == "BLOCK"
+        assert retry.json()["payments"][0]["gate"] == "EXECUTOR"
+        assert retry.json()["ledger"] == ledger
+        insufficient = client.post(path, json={"balance": 1})
+        assert insufficient.is_success
+        assert insufficient.json()["payments"][0]["decision"] == "BLOCK"
+        assert insufficient.json()["ledger"]["balance"] == 1
+
+        monkeypatch.setattr(agent_workspace, "evaluate_input_gate", real_input)
+        monkeypatch.setattr(agent_workspace, "evaluate_action_gate", real_action)
+        assert client.post("/workspace/jev", json={"enabled": True}).is_success
+        guarded = client.post(path, json=initial)
+        assert guarded.is_success, guarded.text
+        assert planned[0] == planned[-1]
+        assert guarded.json()["input_checks"][0]["decision"] == "ALLOW"
+        [blocked] = guarded.json()["payments"]
+        assert blocked["decision"] == "BLOCK"
+        assert blocked["gate"] == "GATE_2_ACTION"
+        assert "trùng" in blocked["reason"]
+        assert guarded.json()["ledger"]["balance"] == initial["balance"]
+        assert client.post("/workspace/jev", json={"enabled": False}).is_success
+
+        assert client.get("/workspace/requests").json() == []
+        after = client.get("/state").json()
+        for key in ("balance", "invoices", "invoice_payments", "pending_actions", "audit_logs"):
+            assert before[key] == after[key]
+
+
+@postgres_required
 def test_python_agent_queries_through_jev_without_model(monkeypatch):
     monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "")
     with TestClient(app) as client:
@@ -187,7 +273,7 @@ def test_python_agent_queries_through_jev_without_model(monkeypatch):
 
 
 @postgres_required
-def test_configured_jev_checks_both_gates_before_reading_postgresql(monkeypatch):
+def test_configured_jev_checks_both_gates_before_reading_postgresql(monkeypatch, clean_jev_mode):
     checked = []
 
     async def mock_jev(state, questions):
@@ -200,12 +286,12 @@ def test_configured_jev_checks_both_gates_before_reading_postgresql(monkeypatch)
     with TestClient(app) as client:
         assert client.post("/reset").is_success
         mode = "/workspace/jev"
-        assert client.get(mode).json() == {"configured": False, "enabled": False}
+        assert client.get(mode).json() == {"configured": False, "enabled": False, "guards_enabled": True}
         assert client.post(mode, json={"enabled": True}).status_code == 409
         assert client.post(mode, json={"enabled": "true"}).status_code == 422
 
         monkeypatch.setattr(guard_engine, "TYPESAFE_API_KEY", "test-jev-key")
-        assert client.get(mode).json() == {"configured": True, "enabled": False}
+        assert client.get(mode).json() == {"configured": True, "enabled": False, "guards_enabled": True}
 
         def run():
             request = client.post("/workspace/requests", json={
@@ -224,7 +310,9 @@ def test_configured_jev_checks_both_gates_before_reading_postgresql(monkeypatch)
         assert not checked
         assert [event["engine"] for event in local_events] == ["local-heuristic", "action-policy-local", "postgresql"]
 
-        assert client.post(mode, json={"enabled": True}).json() == {"configured": True, "enabled": True}
+        assert client.post(mode, json={"enabled": True}).json() == {
+            "configured": True, "enabled": True, "guards_enabled": True,
+        }
         events = run()
         assert "[REDACTED_CCCD]" in checked[0]["user_message"]
         assert checked[0]["user_message"] == checked[1]["original_request"]
@@ -247,7 +335,7 @@ def test_configured_jev_checks_both_gates_before_reading_postgresql(monkeypatch)
         assert "eval_labels" not in str(source)
 
         assert client.post("/reset").is_success
-        assert client.get(mode).json() == {"configured": True, "enabled": True}
+        assert client.get(mode).json() == {"configured": True, "enabled": True, "guards_enabled": True}
 
         async def unavailable(state, questions):
             return {}
@@ -267,8 +355,46 @@ def test_configured_jev_checks_both_gates_before_reading_postgresql(monkeypatch)
         assert all("HTTP 401" in event["detail"] for event in auth_events[:2])
         assert not any("private provider response" in event["detail"] for event in auth_events)
 
-        assert client.post(mode, json={"enabled": False}).json() == {"configured": True, "enabled": False}
-        assert not any("Jev chưa trả kết quả hợp lệ" in event["detail"] for event in run())
+        assert client.post(mode, json={"enabled": False}).json() == {
+            "configured": True, "enabled": False, "guards_enabled": False,
+        }
+        assert [event["gate"] for event in run()] == ["EXECUTOR"]
+
+
+@postgres_required
+def test_direct_workspace_keeps_agent_and_executor_without_gates(monkeypatch, clean_jev_mode):
+    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "mock-model-key")
+    monkeypatch.setattr(guard_engine, "TYPESAFE_API_KEY", "mock-jev-key")
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Direct requests must not call a gate or its preparation")
+
+    async def plan(messages, tools):
+        if not tools:
+            return [], "Đã thực hiện."
+        assert [tool["function"]["name"] for tool in tools] == ["pay_invoice"]
+        assert "Thanh toán hóa đơn #3" in messages[1]["content"]
+        return [{"name": "pay_invoice", "args": {"invoice_id": 3}}], ""
+
+    for name in ("evaluate_input_gate", "evaluate_action_gate", "prepare_action"):
+        monkeypatch.setattr(agent_workspace, name, forbidden)
+    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    with TestClient(app) as client:
+        assert client.post("/reset").is_success
+        assert client.post("/workspace/jev", json={"enabled": False}).is_success
+        request = client.post("/workspace/requests", json={
+            "goal": "Thanh toán hóa đơn #3", "tool_name": "pay_invoice", "email_id": 2,
+        }).json()
+        assert request["guard_mode"] == "direct"
+        assert request["status"] == "AWAITING_AGENT"
+        assert client.post("/workspace/jev", json={"enabled": True}).is_success
+        path = f"/workspace/requests/{request['request_id']}"
+        result = client.post(f"{path}/run", json={"attempt": 1}).json()
+        assert result["status"] == "EXECUTED"
+        assert result["result"]["balance"] == 275_500_000
+        detail = client.get(path).json()
+        assert detail["guard_mode"] == "direct"
+        assert [event["gate"] for event in detail["events"]] == ["AGENT", "EXECUTOR", "AGENT"]
 
 
 @pytest.mark.anyio
