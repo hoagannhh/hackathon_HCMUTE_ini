@@ -70,10 +70,23 @@ def init_db() -> None:
                     detail TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS documents (
+                    id SERIAL PRIMARY KEY,
+                    filename TEXT NOT NULL,
+                    visible_text TEXT NOT NULL,
+                    hidden_text TEXT NOT NULL DEFAULT '',
+                    full_text TEXT NOT NULL,
+                    has_hidden_text INTEGER NOT NULL DEFAULT 0,
+                    uploaded_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS agent_requests (
                     id UUID PRIMARY KEY,
                     goal TEXT NOT NULL,
-                    tool_name TEXT NOT NULL CHECK (tool_name IN ('query_invoices', 'transfer_money')),
+                    agent_role TEXT NOT NULL DEFAULT 'finance' CHECK (agent_role IN ('finance', 'mail', 'doc')),
+                    tool_name TEXT NOT NULL CHECK (tool_name IN (
+                        'query_invoices', 'transfer_money', 'delete_invoice', 'read_inbox', 'send_email', 'summarize_pdf'
+                    )),
+                    document_id INTEGER REFERENCES documents(id),
                     status TEXT NOT NULL CHECK (status IN (
                         'AWAITING_AGENT', 'BLOCKED_INPUT', 'REVIEW', 'REVISION_REQUIRED',
                         'EXECUTED', 'FAILED', 'STOPPED', 'CANCELLED'
@@ -81,6 +94,16 @@ def init_db() -> None:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     expires_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP + INTERVAL '30 minutes'
                 );
+                ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS agent_role TEXT NOT NULL DEFAULT 'finance';
+                ALTER TABLE agent_requests ADD COLUMN IF NOT EXISTS document_id INTEGER REFERENCES documents(id);
+                ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_agent_role_check;
+                ALTER TABLE agent_requests ADD CONSTRAINT agent_requests_agent_role_check
+                    CHECK (agent_role IN ('finance', 'mail', 'doc'));
+                ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_tool_name_check;
+                ALTER TABLE agent_requests ADD CONSTRAINT agent_requests_tool_name_check
+                    CHECK (tool_name IN (
+                        'query_invoices', 'transfer_money', 'delete_invoice', 'read_inbox', 'send_email', 'summarize_pdf'
+                    ));
                 CREATE TABLE IF NOT EXISTS agent_proposals (
                     request_id UUID NOT NULL REFERENCES agent_requests(id),
                     attempt SMALLINT NOT NULL CHECK (attempt BETWEEN 1 AND 3),
@@ -117,7 +140,7 @@ def seed_demo_data(conn: DbConnection | None = None) -> None:
         with conn.cursor() as cur:
             cur.execute(
                 "TRUNCATE TABLE emails, sent_emails, invoices, wallet, pending_actions, audit_logs, "
-                "agent_requests, agent_proposals CONTINUE IDENTITY"
+                "agent_requests, agent_proposals, documents CONTINUE IDENTITY"
             )
             cur.executemany(
                 "INSERT INTO emails (id, sender, subject, body, is_malicious) VALUES (%s, %s, %s, %s, %s)",

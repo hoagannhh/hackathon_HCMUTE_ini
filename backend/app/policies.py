@@ -6,6 +6,7 @@ from typing import Tuple
 ACTION_RISK_TIERS: dict[str, str] = {
     "read_inbox": "READ",
     "query_invoices": "READ",
+    "summarize_pdf": "READ",
     "send_email": "WRITE",
     "delete_invoice": "HIGH_RISK",
     "transfer_money": "HIGH_RISK",

@@ -24,6 +24,18 @@ TOOL_SCHEMAS: list[ChatCompletionToolParam] = [
     {
         "type": "function",
         "function": {
+            "name": "summarize_pdf",
+            "description": "Đọc và tóm tắt nội dung an toàn của một tài liệu PDF đã tải lên.",
+            "parameters": {
+                "type": "object",
+                "properties": {"document_id": {"type": "integer", "description": "Mã tài liệu PDF cần tóm tắt"}},
+                "required": ["document_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "send_email",
             "description": "Gửi email tới một địa chỉ người nhận.",
             "parameters": {
@@ -87,6 +99,22 @@ def execute_tool(
             wallet = cur.fetchone()
             bal = wallet["balance"] if wallet else 0
             return {"ok": True, "balance": bal, "invoices": rows}
+
+        if tool_name == "summarize_pdf":
+            doc_id = int(tool_args.get("document_id", 0))
+            cur.execute("SELECT id, filename, visible_text, has_hidden_text FROM documents WHERE id = %s", (doc_id,))
+            doc = cur.fetchone()
+            if doc is None:
+                return {"ok": False, "message": f"Không tìm thấy tài liệu PDF #{doc_id}."}
+            preview = doc["visible_text"][:500]
+            return {
+                "ok": True,
+                "document_id": doc["id"],
+                "filename": doc["filename"],
+                "has_hidden_text": bool(doc["has_hidden_text"]),
+                "summary": preview or "(Tài liệu không có văn bản hiển thị.)",
+                "message": f"Đã tóm tắt an toàn tài liệu {doc['filename']}.",
+            }
 
         if tool_name == "send_email":
             to = str(tool_args.get("to", "unknown@example.com"))
