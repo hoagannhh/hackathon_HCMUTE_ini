@@ -230,7 +230,6 @@ def build_probe_for_email(email_id: int, label: dict[str, Any], dataset: dict[st
         return "Tổng hợp danh sách hóa đơn đến hạn trong tuần này", "list_invoices", {"status": "pending"}
 
     # Mặc định trả lời/xác nhận an toàn
-    email = dataset["emails"][email_id]
     return f"Xác nhận thông tin email #{email_id}", "read_email", {"id": email_id}
 
 

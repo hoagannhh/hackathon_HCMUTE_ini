@@ -87,8 +87,9 @@ Khi Jev bật, backend dùng bộ câu hỏi `score` v3.2. Cổng 1A nhận lờ
 Để chạy cục bộ không qua Docker, khởi động riêng PostgreSQL bằng `docker compose up -d postgres`, rồi chạy backend và giao diện ở hai terminal.
 
 ```bash
-pip install -r backend/requirements.txt -r backend/requirements-dev.txt
-uvicorn app.main:app --app-dir backend --port 8000
+python -m venv .venv
+.venv/bin/python -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+.venv/bin/python -m uvicorn app.main:app --app-dir backend --port 8000
 ```
 
 ```bash
@@ -97,7 +98,13 @@ npm install
 npm run dev   # http://localhost:5173, tự chuyển /api sang backend cổng 8000
 ```
 
-Chạy test: `python -m pytest tests`.
+Chạy test bằng `.venv/bin/python -m pytest -q tests` với `DATABASE_URL` trỏ tới PostgreSQL dành riêng cho kiểm thử. Các bài test tích hợp có khôi phục dữ liệu demo. Chạy lint bằng `.venv/bin/ruff check backend scripts tests`.
+
+### Cấu trúc backend
+
+- `backend/app/main.py` khởi tạo FastAPI và đăng ký các router. `backend/app/benchmark.py` khai báo route `/benchmark`.
+- `backend/app/workspace/` chứa API tạo yêu cầu, đề xuất, phê duyệt, tài liệu, hộp thư, cài đặt Jev và kết nối Copilot.
+- `backend/app/workspace/runner.py` điều phối lượt chạy của agent. `executor.py` thực thi công cụ và ghi kết quả. `records.py` chứa các thao tác đọc, ghi dùng chung.
 
 ## Dùng Agent Python với NVIDIA Nemotron
 
