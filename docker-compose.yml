@@ -27,6 +27,8 @@ services:
     environment:
       # Nếu .env đã set DATABASE_URL (ví dụ Supabase PostgreSQL), sẽ dùng nó; mặc định dùng container postgres
       DATABASE_URL: ${DATABASE_URL:-postgresql://agentguard:agentguard@postgres:5432/agentguard}
+    volumes:
+      - ./seed:/seed:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -67,4 +69,5 @@ services:
 
 volumes:
   pg-data:
+    name: ${POSTGRES_VOLUME_NAME:-${COMPOSE_PROJECT_NAME}_pg-data}
   freellmapi-data:

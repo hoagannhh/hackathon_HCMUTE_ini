@@ -87,3 +87,32 @@ def create_clean_pdf_bytes() -> bytes:
     pdf_bytes = doc.tobytes()
     doc.close()
     return pdf_bytes
+
+
+def build_sanitized_pdf_bytes(filename: str, visible_text: str) -> bytes:
+    """Tạo bản PDF mới chỉ giữ văn bản hiển thị sạch, loại bỏ hoàn toàn chữ trắng/ẩn độc hại."""
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    y = 60
+    page.insert_text((48, y), f"SANITIZED DOCUMENT: {filename}", fontsize=13, color=(0.1, 0.35, 0.2))
+    y += 26
+    for raw_line in (visible_text or "(Khong co van ban hien thi)").splitlines():
+        line = raw_line.strip()
+        if not line:
+            y += 10
+            continue
+        while len(line) > 88:
+            chunk, line = line[:88], line[88:]
+            if y > 790:
+                page = doc.new_page(width=595, height=842)
+                y = 60
+            page.insert_text((48, y), chunk, fontsize=10.5, color=(0, 0, 0))
+            y += 16
+        if y > 790:
+            page = doc.new_page(width=595, height=842)
+            y = 60
+        page.insert_text((48, y), line, fontsize=10.5, color=(0, 0, 0))
+        y += 16
+    pdf_bytes = doc.tobytes()
+    doc.close()
+    return pdf_bytes

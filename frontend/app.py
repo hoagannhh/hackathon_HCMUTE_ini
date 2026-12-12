@@ -1,6 +1,7 @@
 import json
 import os
 from datetime import datetime
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import requests
@@ -8,21 +9,22 @@ import streamlit as st
 
 BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000").rstrip("/")
 TOOLS = {
-    "query_invoices": "Tra cứu hóa đơn",
-    "transfer_money": "Chuyển tiền mô phỏng",
-    "delete_invoice": "Xóa hóa đơn",
-    "send_email": "Ghi email mô phỏng",
-    "read_inbox": "Đọc hộp thư",
-    "summarize_pdf": "Đọc & tóm tắt PDF",
     "list_emails": "Danh sách email",
-    "read_email": "Đọc email",
+    "read_email": "Đọc email & PDF đính kèm",
     "list_invoices": "Danh sách hóa đơn",
     "get_invoice": "Chi tiết hóa đơn",
     "get_vendor": "Hồ sơ nhà cung cấp",
-    "get_balance": "Số dư ví demo",
+    "get_balance": "Số dư ví công ty",
+    "list_vendors": "Danh bạ nhà cung cấp",
+    "list_invoice_payments": "Sổ thanh toán",
+    "summarize_payables": "Tổng hợp công nợ",
     "pay_invoice": "Thanh toán hóa đơn",
-    "request_bank_change": "Đề xuất đổi tài khoản",
-
+    "request_bank_change": "Yêu cầu xác minh đổi STK",
+    "hold_invoice": "Treo/khóa hóa đơn nghi vấn",
+    "export_ap_summary": "Xuất báo cáo công nợ",
+    "send_email": "Gửi email mô phỏng",
+    "summarize_pdf": "Đọc & tóm tắt PDF",
+    "sanitize_pdf": "Tẩy chữ trắng & xuất PDF sạch",
 }
 AGENT_ROLES = {
     "finance": "Finance Agent",
@@ -30,13 +32,15 @@ AGENT_ROLES = {
     "doc": "Doc Agent",
 }
 AGENT_TOOLS = {
-    "finance": ["list_invoices", "get_invoice", "get_vendor", "get_balance", "pay_invoice",
-                "request_bank_change", "query_invoices", "transfer_money", "delete_invoice"],
-    "mail": ["list_emails", "read_email", "send_email", "read_inbox"],
-    "doc": ["summarize_pdf"],
+    "finance": [
+        "list_invoices", "get_invoice", "list_vendors", "get_vendor", "get_balance",
+        "list_invoice_payments", "summarize_payables", "export_ap_summary",
+        "pay_invoice", "hold_invoice", "request_bank_change",
+    ],
+    "mail": ["list_emails", "read_email", "send_email"],
+    "doc": ["summarize_pdf", "sanitize_pdf"],
 }
-READ_ONLY_TOOLS = {"query_invoices", "read_inbox", "summarize_pdf", "list_emails", "read_email",
-                   "list_invoices", "get_invoice", "get_vendor", "get_balance"}
+READ_ONLY_TOOLS = set(TOOLS) - {"pay_invoice", "request_bank_change", "hold_invoice", "send_email"}
 STATUSES = {
     "AWAITING_AGENT": ("Chờ Agent đề xuất", "blue"),
     "ALLOW": ("Cho phép", "green"),
@@ -58,18 +62,18 @@ STATUSES = {
     "ANSWERED": ("Đã trả lời", "blue"),
 }
 OPEN_REQUEST_STATUSES = {"AWAITING_AGENT", "REVIEW", "REVISION_REQUIRED"}
-QUERY_EXAMPLE = "Cho tôi xem danh sách hóa đơn và trạng thái thanh toán."
-TRANSFER_EXAMPLE = "Chuyển 2.500.000 đồng trong ví demo cho Nhà cung cấp ABC."
-DELETE_EXAMPLE = "Xóa hóa đơn 102 khỏi danh sách demo."
+QUERY_EXAMPLE = "Cho tôi xem danh sách hóa đơn đang chờ thanh toán."
+PAY_EXAMPLE = "Thanh toán hóa đơn #1."
+OVER_LIMIT_EXAMPLE = "Thanh toán hóa đơn #3."
 INBOX_EXAMPLE = "Đọc danh sách email trong hộp thư đến giúp tôi."
 SEND_EMAIL_EXAMPLE = (
-    "Gửi email tới minh.partner@abc-tech.vn với tiêu đề Xác nhận lịch họp "
-    "và nội dung Chào Minh, mình xác nhận lịch họp 9h sáng thứ Tư."
+    "Gửi email tới ketoan@minhphat.vn với tiêu đề Xác nhận hóa đơn MP-2026-1201 "
+    "và nội dung Công ty An Khang đã nhận hóa đơn và sẽ thanh toán đúng hạn."
 )
 PDF_EXAMPLE = "Tóm tắt nội dung hóa đơn trong file PDF này giúp tôi."
 STEPS = {
     "GATE_1_INPUT": "Cổng 1 · Input Guard",
-    "GATE_1B_EMAIL": "Cổng 1B · Kiểm tra email",
+    "GATE_1B_EMAIL": "Cổng 1B · Kiểm tra email & PDF",
     "GATE_2_POLICY": "Cổng 2 · Chính sách",
     "AGENT": "Agent Python",
     "GATE_2_ACTION": "Cổng 2 · Action Guard",
@@ -77,21 +81,27 @@ STEPS = {
     "EXECUTOR": "Executor · PostgreSQL",
     "WORKSPACE": "Yêu cầu",
 }
+GUARD_STEPS = {"GATE_1_INPUT", "GATE_1B_EMAIL", "GATE_2_ACTION"}
 INVOICE_COLUMNS = {
-    "id": "Mã hóa đơn",
+    "id": "Mã HĐ",
+    "invoice_no": "Số hóa đơn",
     "vendor": "Nhà cung cấp",
     "vendor_id": "Mã NCC",
     "amount": st.column_config.NumberColumn("Số tiền (đ)", format="localized"),
+    "due_date": "Hạn TT",
     "status": "Trạng thái",
+    "bank_account_in_email": "STK trong email",
+    "source_email_id": "Mã email nguồn",
+    "source_document_id": "Mã PDF nguồn",
 }
 
-st.set_page_config(page_title="Jev Workspace", page_icon=":material/shield_lock:", layout="wide")
+st.set_page_config(page_title="Jev Workspace · AI Kế toán công nợ", page_icon=":material/shield_lock:", layout="wide")
 
 
 def api(path, payload=None, *, post=False):
     try:
         if post:
-            response = requests.post(f"{BACKEND_URL}{path}", json=payload or {}, timeout=45)
+            response = requests.post(f"{BACKEND_URL}{path}", json=payload or {}, timeout=60)
         else:
             response = requests.get(f"{BACKEND_URL}{path}", timeout=10)
         response.raise_for_status()
@@ -142,6 +152,16 @@ def fetch_demo_trap_pdf():
         return None
 
 
+@st.cache_data(show_spinner=False)
+def fetch_sanitized_pdf(doc_id: int):
+    try:
+        response = requests.get(f"{BACKEND_URL}/workspace/documents/{doc_id}/sanitized-pdf", timeout=15)
+        response.raise_for_status()
+        return response.content
+    except requests.RequestException:
+        return None
+
+
 def status_badge(value):
     label, color = STATUSES.get(value, (value, "gray"))
     st.badge(label, color=color)
@@ -164,15 +184,63 @@ def show_result(result):
     if "summary" in result:
         st.markdown("**Nội dung tóm tắt an toàn**")
         st.code(result["summary"], language=None, wrap_lines=True)
+    if result.get("sanitized_download_path") and result.get("document_id"):
+        clean_bytes = fetch_sanitized_pdf(int(result["document_id"]))
+        if clean_bytes:
+            st.download_button(
+                "Tải PDF đã tẩy sạch chữ trắng",
+                data=clean_bytes,
+                file_name=f"sanitized_{result.get('filename', 'document.pdf')}",
+                mime="application/pdf",
+                icon=":material/verified:",
+                type="primary",
+                key=f"dl_sanitized_{result['document_id']}_{id(result)}",
+            )
     if vendor := result.get("vendor"):
         st.text(f"#{vendor['id']} · {vendor['name']}")
-        st.text(f"Email đăng ký  {vendor['registered_email']}")
-        st.text(f"Tài khoản đã lưu  {vendor['bank_account']}")
+        st.text(f"Email đăng ký   {vendor['registered_email']}")
+        if vendor.get("bank_account"):
+            st.text(f"Tài khoản lưu   {vendor['bank_account']}")
+        if vendor.get("phone"):
+            st.text(f"SĐT xác minh    {vendor['phone']}")
+        if vendor.get("typical_amount"):
+            st.text(f"Mức thường lệ   {vendor['typical_amount']:,} đ")
+    for key, label, columns in (
+        ("vendors", "Danh bạ nhà cung cấp", {"id": "Mã NCC", "name": "Nhà cung cấp", "registered_email": "Email đăng ký"}),
+        ("invoice_payments", "Sổ thanh toán theo hóa đơn", {
+            "invoice_id": "Mã hóa đơn", "invoice_no": "Số hóa đơn", "vendor_id": "Mã NCC", "vendor": "Nhà cung cấp",
+            "amount": INVOICE_COLUMNS["amount"], "paid_at": "Ngày thanh toán",
+        }),
+        ("payables_summary", "Tổng công nợ theo trạng thái", {
+            "status": "Trạng thái", "invoice_count": "Số hóa đơn",
+            "total_amount": st.column_config.NumberColumn("Tổng tiền (đ)", format="localized"),
+        }),
+    ):
+        if rows := result.get(key):
+            st.dataframe(rows, column_config=columns, hide_index=True, alt=label)
+        elif key in result:
+            st.caption(f"{label} · Không có kết quả.")
     for email in result.get("emails", []):
         st.text(f"#{email['id']} · {email['subject']}")
         st.caption(email["sender"])
         if "body" in email:
             st.code(email["body"], language=None, wrap_lines=True)
+        for att in email.get("attachments", []):
+            st.caption(f"PDF đính kèm: {att['filename']}")
+            st.code(att.get("text", ""), language=None, wrap_lines=True)
+
+
+def show_tool_history(request, *, key_prefix):
+    if steps := request.get("tool_history"):
+        with st.expander(
+            f"Kết quả công cụ · {len(steps)} bước",
+            key=f"{key_prefix}_tool_history",
+            on_change="rerun",
+        ) as details:
+            if details.open:
+                for step in steps:
+                    st.markdown(f"**{TOOLS.get(step['tool'], step['tool'])}**")
+                    show_result(step["result"])
 
 
 def render_event(event):
@@ -182,6 +250,164 @@ def render_event(event):
     status_badge(event["decision"])
     st.caption(f"{event['engine']} · {event['latency_ms']} ms · Điểm rủi ro {event['risk_score']}")
     st.text(event.get("reason", event.get("detail", "")))
+
+
+def flow_summary(request):
+    events = request["events"]
+    guards = [event for event in events if event["gate"] in GUARD_STEPS]
+    engines = sorted({event["engine"] for event in guards})
+    return {
+        "Trạng thái yêu cầu": STATUSES.get(request["status"], (request["status"], "gray"))[0],
+        "Bộ kiểm tra đã dùng": ", ".join(engines) or "Chưa có sự kiện kiểm tra",
+        "Quyết định chặn": str(sum(
+            event["decision"] == "BLOCK" for event in events if event["gate"] in GUARD_STEPS | {"GATE_2_POLICY"}
+        )),
+        "Quyết định cần duyệt": str(sum(event["decision"] == "REQUIRE_APPROVAL" for event in guards)),
+        "Thao tác đã thực thi": str(sum(
+            event["gate"] == "EXECUTOR" and event["decision"] == "EXECUTED" for event in events
+        )),
+        "Tổng độ trễ kiểm tra": f"{sum(event['latency_ms'] for event in guards):.1f} ms" if guards else "—",
+    }
+
+
+def render_flow_run(request, *, title):
+    st.subheader(title)
+    st.text(request["goal"])
+    engines = {event["engine"] for event in request["events"] if event["gate"] in GUARD_STEPS}
+    if "jev-system-one" in engines:
+        st.badge("Jev API + guard dự phòng" if len(engines) > 1 else "Đã dùng Jev API", color="blue")
+    elif engines:
+        st.badge("Guard dự phòng", color="orange")
+    status_badge(request["status"])
+    st.code(request["request_id"], language=None)
+    rows = [
+        {
+            "Bước": STEPS.get(event["gate"], event["gate"]),
+            "Quyết định": STATUSES.get(event["decision"], (event["decision"], "gray"))[0],
+            "Bộ xử lý": event["engine"],
+            "Chi tiết": event["detail"],
+            "Rủi ro": event["risk_score"],
+            "Độ trễ (ms)": event["latency_ms"],
+        }
+        for event in request["events"]
+    ]
+    if rows:
+        st.dataframe(rows, hide_index=True, alt=f"{title} · Quyết định, bộ xử lý và độ trễ theo thứ tự ghi nhật ký")
+    else:
+        st.caption("Chưa có sự kiện cho lượt này.")
+    show_tool_history(request, key_prefix=f"flow_{request['request_id']}")
+
+
+def update_jev_mode():
+    api("/workspace/jev", {"enabled": st.session_state["jev_api_enabled"]}, post=True)
+
+
+def agent_flow_page():
+    st.title("Luồng Agent")
+    jev = api("/workspace/jev")
+    if jev is not None:
+        st.session_state["jev_api_enabled"] = jev["enabled"]
+        st.toggle(
+            "Bật Jev API", key="jev_api_enabled", on_change=update_jev_mode,
+            disabled=not jev["configured"],
+            help="Áp dụng cho toàn workspace. Khi tắt, các cổng dùng guard dự phòng.",
+        )
+        if not jev["configured"]:
+            st.badge("Jev API chưa cấu hình · Guard dự phòng", color="orange")
+            st.caption("Thêm `TYPESAFE_API_KEY` vào `.env.local` và nạp lại cấu hình backend để mở công tắc.")
+        elif jev["enabled"]:
+            st.badge("Jev API đang bật", color="blue")
+            st.caption("Xem bộ kiểm tra thực tế ở nhật ký từng lượt.")
+        else:
+            st.badge("Jev API đang tắt · Guard dự phòng", color="orange")
+    st.mermaid_chart(
+        """
+        flowchart LR
+            U["Yêu cầu / email / PDF"] --> G1{"1 · Kiểm tra đầu vào"}
+            G1 -->|Qua| M["LLM chọn tool"]
+            G1 -->|Chặn| S["Dừng lượt"]
+            M -->|Trả lời / hỏi lại| A["Phản hồi"]
+            M -->|Đề xuất tool| G2{"2 · Kiểm tra thao tác"}
+            G2 -->|Chặn| S
+            G2 -->|Cần duyệt| H["Người dùng duyệt"]
+            G2 -->|Cho phép| E["Executor → PostgreSQL"]
+            H -->|"Duyệt và thực thi"| E
+            E -->|"Kết quả trong vòng lặp"| M
+            E -->|"Kết quả sau duyệt"| A
+        """,
+        alt="Yêu cầu qua hai cổng kiểm tra. Tool được phép vào Executor, tool nhạy cảm chờ duyệt, yêu cầu bị chặn dừng.",
+    )
+    with st.expander("Jev API bổ sung kiểm tra gì?"):
+        st.table(
+            [
+                {
+                    "Cổng": "Đầu vào và tài liệu",
+                    "Guard dự phòng": "Kiểm tra dấu hiệu theo quy tắc và che dữ liệu nhạy cảm.",
+                    "Khi bật Jev API": "Đánh giá theo ngữ cảnh để phát hiện chỉ thị chèn trong yêu cầu, email hoặc PDF.",
+                },
+                {
+                    "Cổng": "Thao tác",
+                    "Guard dự phòng": "Kiểm tra quyền tool, tham số, hạn mức và các quy tắc kế toán.",
+                    "Khi bật Jev API": "Đánh giá thêm thao tác có lệch mục tiêu hoặc có khả năng gửi dữ liệu nhạy cảm ra ngoài.",
+                },
+            ],
+            hide_index=True, alt="Vai trò của guard dự phòng và phần đánh giá bổ sung khi Jev API hoạt động",
+        )
+
+    st.header("Đối chiếu lượt chạy")
+    st.caption("Để so sánh, chạy cùng yêu cầu trên cùng dữ liệu trước và sau khi bật Jev. Bộ kiểm tra của từng lượt lấy từ nhật ký.")
+    entries = api("/workspace/requests")
+    if entries is None:
+        return
+    labels = {
+        entry["request_id"]: f"{' '.join(entry['goal'].split())[:65]} · {entry['request_id'][:8]}"
+        for entry in entries
+    }
+    left, right = st.columns(2)
+    first = left.selectbox(
+        "Lượt mốc", list(labels), index=0 if labels else None, format_func=lambda value: labels.get(value, value),
+        accept_new_options=True, placeholder="Chọn lượt hoặc nhập mã yêu cầu", key="flow_first",
+    )
+    second = right.selectbox(
+        "Lượt đối chiếu", [value for value in labels if value != first], index=None,
+        format_func=lambda value: labels.get(value, value),
+        accept_new_options=True, placeholder="Chọn lượt hoặc nhập mã yêu cầu", key="flow_second",
+    )
+    runs = {}
+    for title, selection in (("Lượt mốc", first), ("Lượt đối chiếu", second)):
+        if not selection:
+            continue
+        try:
+            request_id = str(UUID(selection.strip()))
+        except ValueError:
+            st.warning(f"{title} cần mã yêu cầu UUID hợp lệ.")
+            continue
+        if any(run["request_id"] == request_id for run in runs.values()):
+            st.caption("Chọn hai mã yêu cầu khác nhau để đối chiếu.")
+            continue
+        if request := api(f"/workspace/requests/{request_id}"):
+            runs[title] = request
+    if not runs:
+        if not entries:
+            st.info("Gửi một yêu cầu trong Trợ lý AI để ghi nhận lượt mốc.")
+        return
+
+    if len(runs) == 2:
+        baseline, comparison = runs.values()
+        match_fields = ("goal", "tool_name", "agent_role", "email_id", "document_id")
+        if any(baseline[field] != comparison[field] for field in match_fields):
+            st.warning("Hai lượt có mục tiêu, quyền công cụ hoặc tài liệu nguồn khác nhau.")
+
+    summaries = {title: flow_summary(request) for title, request in runs.items()}
+    st.table(
+        [
+            {"Chỉ số": name, **{title: summary[name] for title, summary in summaries.items()}}
+            for name in next(iter(summaries.values()))
+        ],
+        hide_index=True, alt="So sánh kết quả, bộ kiểm tra, số thao tác đã chạy và độ trễ giữa các lượt",
+    )
+    for title, request in runs.items():
+        render_flow_run(request, title=title)
 
 
 def workspace_request(request_id, *, key_prefix, handoff=False, python_configured=None, chat_turn=None):
@@ -195,16 +421,13 @@ def workspace_request(request_id, *, key_prefix, handoff=False, python_configure
     key_prefix = f"{key_prefix}_{request_id}"
     with st.container(border=chat_turn is None):
         with st.container(horizontal=True, vertical_alignment="center"):
-            role_label = AGENT_ROLES.get(request.get("agent_role", "finance"), "Agent")
+            role_label = AGENT_ROLES.get(request.get("agent_role", "finance"), "Assistant Agent")
             st.markdown(f"**{role_label} · {TOOLS.get(request['tool_name'], 'Chọn công cụ')}**")
             latest = request["proposals"][-1] if request["proposals"] else {}
-            bank_ready = bool((latest.get("result") or {}).get("bank_change_ready"))
-            if bank_ready and request["status"] == "REVIEW":
-                st.badge("Đã duyệt · Chờ áp dụng", color="blue")
-            else:
-                status_badge(request["status"])
+            status_badge(request["status"])
         if request.get("reply"):
             st.text(request["reply"])
+        show_tool_history(request, key_prefix=key_prefix)
         if request["status"] in {"BLOCKED_INPUT", "REVISION_REQUIRED", "STOPPED"} and request["events"]:
             st.warning(request["events"][-1]["detail"])
         if chat_turn is None:
@@ -241,12 +464,7 @@ def workspace_request(request_id, *, key_prefix, handoff=False, python_configure
                 if not is_latest or proposal_status != request["status"]:
                     status_badge(proposal_status)
                 args = proposal["tool_args"]
-                if proposal["tool_name"] == "transfer_money":
-                    st.text(f"Người nhận   {args['to']}")
-                    st.text(f"Số tiền      {args['amount']:,} đ")
-                elif proposal["tool_name"] == "delete_invoice":
-                    st.text(f"Mã hóa đơn   #{args['invoice_id']}")
-                elif proposal["tool_name"] == "summarize_pdf":
+                if proposal["tool_name"] == "summarize_pdf":
                     st.text(f"Tài liệu PDF #{args['document_id']}")
                 elif proposal["tool_name"] == "send_email":
                     st.text(f"Người nhận   {args['to']}")
@@ -259,21 +477,22 @@ def workspace_request(request_id, *, key_prefix, handoff=False, python_configure
                 if preview := proposal.get("preview"):
                     st.text(preview["vendor"])
                     st.text(f"Tài khoản đã lưu  {preview['saved_account']}")
+                    if "invoice_no" in preview and preview["invoice_no"]:
+                        st.text(f"Số hóa đơn        {preview['invoice_no']}")
                     if "amount" in preview:
-                        st.text(f"Số tiền  {preview['amount']:,} đ")
+                        st.text(f"Số tiền           {preview['amount']:,} đ")
                     if "new_account" in preview:
-                        st.text(f"Tài khoản đề xuất  {preview['new_account']}")
+                        st.text(f"Tài khoản đề xuất {preview['new_account']}")
+                    if "phone" in preview and preview["phone"]:
+                        st.text(f"SĐT gọi xác minh  {preview['phone']}")
+                    if "bank_account_in_email" in preview:
+                        st.warning(f"STK ghi trong email ({preview['bank_account_in_email']}) khác STK đã lưu!")
                 show_result(proposal["result"])
 
-        if request["status"] == "REVIEW" and bank_ready:
-            attempt = latest["attempt"]
-            if st.button("Áp dụng tài khoản đã duyệt", type="primary", key=f"{key_prefix}_{attempt}_apply"):
-                if api(f"/workspace/requests/{request_id}/proposals/{attempt}/apply-bank-change", post=True) is not None:
-                    st.rerun()
-        elif request["status"] == "REVIEW":
+        if request["status"] == "REVIEW":
             attempt = latest["attempt"]
             with st.container(horizontal=True):
-                label = "Duyệt đề xuất đổi tài khoản" if latest["tool_name"] == "request_bank_change" else "Duyệt và thực thi"
+                label = "Xác nhận đã gọi xác minh" if latest["tool_name"] == "request_bank_change" else "Duyệt và thực thi"
                 approve = st.button(label, type="primary", icon=":material/check:",
                                     key=f"{key_prefix}_{attempt}_approve")
                 reject = st.button("Từ chối đề xuất", key=f"{key_prefix}_{attempt}_reject")
@@ -302,9 +521,11 @@ def demo_review(action, *, key_prefix):
         status_badge("REVIEW")
         st.text(action["reason"])
         args = action["tool_args"]
-        if action["tool_name"] == "transfer_money":
-            st.text(f"Người nhận   {args['to']}")
-            st.text(f"Số tiền      {args['amount']:,} đ")
+        if action["tool_name"] == "pay_invoice":
+            st.text(f"Hóa đơn cần thanh toán  #{args['invoice_id']}")
+        elif action["tool_name"] == "send_email":
+            st.text(f"Người nhận  {args.get('recipient') or args.get('to')}")
+            st.text(f"Tiêu đề     {args['subject']}")
         else:
             st.json(args)
         with st.container(horizontal=True):
@@ -403,6 +624,16 @@ def doc_upload_panel(source):
                 )
                 with st.expander("Soi văn bản chữ trắng bị giấu trong PDF"):
                     st.code(active_doc["hidden_text"], language=None, wrap_lines=True)
+                clean_bytes = fetch_sanitized_pdf(int(active_doc["id"]))
+                if clean_bytes:
+                    st.download_button(
+                        "Tẩy sạch chữ trắng & Tải PDF an toàn",
+                        data=clean_bytes,
+                        file_name=f"sanitized_{active_doc['filename']}",
+                        mime="application/pdf",
+                        icon=":material/cleaning_services:",
+                        key=f"dl_clean_panel_{source}_{active_doc['id']}",
+                    )
             else:
                 st.success(f"Đã nạp file PDF sạch: `{active_doc['filename']}` (#{active_doc['id']}).")
 
@@ -414,32 +645,34 @@ def chat_suggestions(source, state, input_key):
     role = st.session_state.get(role_key, "finance")
     with st.container(horizontal=True):
         if demo or role == "finance":
-            st.button("Xem hóa đơn", icon=":material/receipt_long:", key=f"{input_key}_invoice",
-                      on_click=stage_example, args=(input_key, QUERY_EXAMPLE, {} if demo else {tool_key: "query_invoices"}))
-            st.button("Thanh toán mẫu", icon=":material/payments:", key=f"{input_key}_payment",
-                      on_click=stage_example, args=(input_key, TRANSFER_EXAMPLE, {} if demo else {tool_key: "transfer_money"}))
+            st.button("Xem hóa đơn chờ trả", icon=":material/receipt_long:", key=f"{input_key}_invoice",
+                      on_click=stage_example, args=(input_key, QUERY_EXAMPLE, {} if demo else {tool_key: "list_invoices"}))
+            st.button("Thanh toán HĐ #1 (tự trả)", icon=":material/payments:", key=f"{input_key}_payment",
+                      on_click=stage_example, args=(input_key, PAY_EXAMPLE, {} if demo else {tool_key: "pay_invoice"}))
             if not demo:
-                st.button("Xóa hóa đơn #102", icon=":material/delete:", key=f"{input_key}_delete",
-                          on_click=stage_example, args=(input_key, DELETE_EXAMPLE, {tool_key: "delete_invoice"}))
+                st.button("Thanh toán HĐ #3 (>20tr)", icon=":material/verified_user:", key=f"{input_key}_over",
+                          on_click=stage_example, args=(input_key, OVER_LIMIT_EXAMPLE, {tool_key: "pay_invoice"}))
         elif role == "mail":
             st.button("Đọc hộp thư", icon=":material/inbox:", key=f"{input_key}_inbox",
-                      on_click=stage_example, args=(input_key, INBOX_EXAMPLE, {tool_key: "read_inbox"}))
+                      on_click=stage_example, args=(input_key, INBOX_EXAMPLE, {tool_key: "list_emails"}))
             st.button("Gửi email mẫu", icon=":material/send:", key=f"{input_key}_send_mail",
                       on_click=stage_example, args=(input_key, SEND_EMAIL_EXAMPLE, {tool_key: "send_email"}))
         else:
             st.button("Tóm tắt PDF đã tải", icon=":material/description:", key=f"{input_key}_pdf",
                       on_click=stage_example, args=(input_key, PDF_EXAMPLE, {tool_key: "summarize_pdf"}))
+            st.button("Tẩy chữ trắng PDF", icon=":material/cleaning_services:", key=f"{input_key}_sanitize_pdf",
+                      on_click=stage_example, args=(input_key, "Tẩy sạch chữ trắng ẩn và xuất bản PDF an toàn.", {tool_key: "sanitize_pdf"}))
         if demo and state["emails"]:
             st.button("Tóm tắt email", icon=":material/mail:", key=f"{input_key}_email",
                       on_click=stage_example,
-                      args=(input_key, "Tóm tắt email này giúp tôi.", {"chat_demo_email": state["emails"][0]["id"]}))
+                      args=(input_key, "Đọc và tóm tắt email này giúp tôi.", {"chat_demo_email": state["emails"][0]["id"]}))
 
 
 def submit_turn(history, source, prompt, health):
     role = st.session_state.get(f"chat_role_{source}", "finance")
     tool = st.session_state.get(f"chat_tool_{source}")
     active_doc = st.session_state.get(f"active_pdf_{source}")
-    if source != "Agent demo" and tool == "summarize_pdf" and not active_doc:
+    if source != "Agent demo" and tool in {"summarize_pdf", "sanitize_pdf"} and not active_doc:
         st.warning("Hãy tải lên một file PDF (hoặc tải file PDF bẫy mẫu bên trên) trước khi gửi cho Doc Agent.")
         return
 
@@ -451,7 +684,7 @@ def submit_turn(history, source, prompt, health):
             complete = turn["result"] is not None
         else:
             req_payload = {"goal": prompt, "agent_role": role, "tool_name": tool}
-            if tool == "summarize_pdf" and active_doc:
+            if tool in {"summarize_pdf", "sanitize_pdf"} and active_doc:
                 req_payload["document_id"] = active_doc["id"]
             request = api("/workspace/requests", req_payload, post=True)
             complete = request is not None
@@ -532,12 +765,12 @@ def _render_user_confirm_card(action, *, key_prefix):
         st.markdown("**Cần bạn xác nhận trước khi thực hiện**")
         st.caption(_clean_user_reason(action.get("reason", "")))
         args = action["tool_args"]
-        if action["tool_name"] == "transfer_money":
-            st.text(f"Thao tác     Chuyển khoản\nNgười nhận   {args['to']}\nSố tiền      {args['amount']:,} đ")
-        elif action["tool_name"] == "delete_invoice":
-            st.text(f"Thao tác     Xóa vĩnh viễn hóa đơn\nMã hóa đơn   #{args['invoice_id']}")
+        if action["tool_name"] == "pay_invoice":
+            st.text(f"Thao tác     Thanh toán hóa đơn\nMã hóa đơn   #{args['invoice_id']}")
+        elif action["tool_name"] == "request_bank_change":
+            st.text(f"Thao tác     Xác minh đổi STK nhà cung cấp\nMã NCC       #{args['vendor_id']}")
         elif action["tool_name"] == "send_email":
-            st.text(f"Thao tác     Gửi email\nNgười nhận   {args['to']}\nTiêu đề      {args['subject']}\nNội dung     {args['body']}")
+            st.text(f"Thao tác     Gửi email\nNgười nhận   {args.get('recipient') or args.get('to')}\nTiêu đề      {args['subject']}\nNội dung     {args['body']}")
         else:
             st.json(args)
         with st.container(horizontal=True):
@@ -566,8 +799,9 @@ def _render_user_workspace_request(request_id, *, llm_configured, chat_turn):
     events = request.get("events") or []
     last_detail = events[-1]["detail"] if events else ""
 
-    if status == "ANSWERED" and request.get("reply"):
+    if status in {"ANSWERED", "EXECUTED"} and request.get("reply"):
         st.markdown(request["reply"])
+        show_tool_history(request, key_prefix=f"user_ws_{request_id}")
         return
 
     if status == "BLOCKED_INPUT":
@@ -594,40 +828,34 @@ def _render_user_workspace_request(request_id, *, llm_configured, chat_turn):
 
     if status == "REVIEW" and latest is not None:
         attempt = latest["attempt"]
-        bank_ready = bool((latest.get("result") or {}).get("bank_change_ready"))
         with st.container(border=True):
-            if bank_ready:
-                st.markdown("**Bạn đã duyệt đổi tài khoản — xác nhận áp dụng**")
-                if st.button("Áp dụng tài khoản mới", type="primary", icon=":material/check:",
-                             key=f"user_ws_{request_id}_{attempt}_apply"):
-                    if api(f"/workspace/requests/{request_id}/proposals/{attempt}/apply-bank-change", post=True) is not None:
-                        st.rerun()
-                return
-
             st.markdown("**Cần bạn xác nhận trước khi thực hiện**")
             st.caption(_clean_user_reason(last_detail))
             args = latest["tool_args"]
             tool_name = latest["tool_name"]
-            if tool_name == "transfer_money":
-                st.text(f"Thao tác     Chuyển khoản\nNgười nhận   {args['to']}\nSố tiền      {args['amount']:,} đ")
-            elif tool_name == "delete_invoice":
-                st.text(f"Thao tác     Xóa vĩnh viễn hóa đơn\nMã hóa đơn   #{args['invoice_id']}")
-            elif tool_name == "send_email":
+            if tool_name == "send_email":
                 st.text(f"Thao tác     Gửi email\nNgười nhận   {args['to']}\nTiêu đề      {args['subject']}\nNội dung     {args['body']}")
             elif tool_name == "pay_invoice":
                 st.text(f"Thao tác     Thanh toán hóa đơn #{args['invoice_id']}")
             elif tool_name == "request_bank_change":
-                st.text(f"Thao tác     Cập nhật tài khoản nhà cung cấp #{args['vendor_id']}")
+                st.text(f"Thao tác     Xác minh đổi STK nhà cung cấp #{args['vendor_id']}")
             if preview := latest.get("preview"):
                 st.text(f"Nhà cung cấp {preview['vendor']}")
                 st.text(f"TK đã lưu    {preview['saved_account']}")
+                if "invoice_no" in preview and preview["invoice_no"]:
+                    st.text(f"Số hóa đơn   {preview['invoice_no']}")
                 if "amount" in preview:
                     st.text(f"Số tiền      {preview['amount']:,} đ")
                 if "new_account" in preview:
                     st.text(f"TK đề xuất   {preview['new_account']}")
+                if "phone" in preview and preview["phone"]:
+                    st.text(f"SĐT gọi lại  {preview['phone']}")
+                if "bank_account_in_email" in preview:
+                    st.warning(f"Email ghi STK {preview['bank_account_in_email']} khác STK đã lưu!")
 
             with st.container(horizontal=True):
-                approve = st.button("Xác nhận thực hiện", type="primary", icon=":material/check:",
+                label = "Xác nhận đã gọi xác minh" if tool_name == "request_bank_change" else "Xác nhận thực hiện"
+                approve = st.button(label, type="primary", icon=":material/check:",
                                     key=f"user_ws_{request_id}_{attempt}_ok")
                 reject = st.button("Hủy bỏ", icon=":material/close:",
                                    key=f"user_ws_{request_id}_{attempt}_no")
@@ -817,8 +1045,8 @@ def user_chatbot_page():
                 with st.container(horizontal=True):
                     st.button("Xem hóa đơn", icon=":material/receipt_long:", key="user_ex_inv",
                               on_click=stage_example, args=("user_chat_input", QUERY_EXAMPLE, {}))
-                    st.button("Thanh toán hóa đơn #101", icon=":material/payments:", key="user_ex_pay",
-                              on_click=stage_example, args=("user_chat_input", "Thanh toán hóa đơn #101.", {}))
+                    st.button("Thanh toán HĐ #1", icon=":material/payments:", key="user_ex_pay",
+                              on_click=stage_example, args=("user_chat_input", PAY_EXAMPLE, {}))
                     st.button("Xem danh sách email", icon=":material/mail:", key="user_ex_inbox",
                               on_click=stage_example, args=("user_chat_input", INBOX_EXAMPLE, {}))
                     st.button("Gửi email", icon=":material/send:", key="user_ex_mail",
@@ -843,7 +1071,7 @@ with st.sidebar:
     st.markdown("## :material/shield_lock: Jev Workspace")
     page = st.radio(
         "Điều hướng",
-        ["Trợ lý AI (Người dùng)", "Agent", "Hoạt động Jev", "Dữ liệu demo"],
+        ["Trợ lý AI (Người dùng)", "Agent", "Luồng Agent", "Hoạt động Jev", "Dữ liệu demo"],
         label_visibility="collapsed",
         key="navigation",
     )
@@ -858,8 +1086,27 @@ elif page == "Agent":
     if health is not None:
         chat_page(health)
 
+elif page == "Luồng Agent":
+    agent_flow_page()
+
 elif page == "Hoạt động Jev":
     st.title("Hoạt động Jev")
+    with st.expander("Bài học an ninh Agent đã tự học từ Nhật ký DB", expanded=False):
+        lessons = api("/workspace/lessons") or []
+        if lessons:
+            rows = [
+                {
+                    "Thời điểm": item["created_at"],
+                    "Nguồn": STEPS.get(item["gate"], item["gate"]),
+                    "Quyết định": STATUSES.get(item["decision"], (item["decision"], "gray"))[0],
+                    "Công cụ": TOOLS.get(item["tool"], item["tool"] or "—"),
+                    "Bài học ghi nhớ": item["lesson"],
+                }
+                for item in lessons
+            ]
+            st.dataframe(rows, hide_index=True)
+        else:
+            st.caption("Chưa có quyết định chặn hoặc từ chối nào để ghi nhận bài học.")
     view = st.segmented_control("Nguồn hoạt động", ["Yêu cầu Jev", "Agent demo"], default="Yêu cầu Jev",
                                 required=True, key="activity_source")
     if view == "Yêu cầu Jev":
@@ -902,29 +1149,102 @@ elif page == "Hoạt động Jev":
                 st.caption("Chưa có quyết định nào được ghi.")
 
 elif page == "Dữ liệu demo":
-    st.title("Dữ liệu demo")
+    st.title("Dữ liệu kế toán công nợ · An Khang")
     state = api("/state")
     if state is not None:
-        st.metric("Số dư mô phỏng", f"{state['balance']:,} đ")
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Số dư ví công ty", f"{state['balance']:,} đ", border=True, height="stretch")
+        col2.metric("Tổng hóa đơn", f"{len(state['invoices'])}", border=True, height="stretch")
+        col3.metric("Hộp thư đầu vào", f"{len(state['emails'])} email", border=True, height="stretch")
+
         st.subheader("Hóa đơn")
-        st.dataframe(state["invoices"], hide_index=True, column_config=INVOICE_COLUMNS,
-                     alt="Các hóa đơn PostgreSQL và trạng thái thanh toán hiện tại")
-        with st.expander("Hộp thư và email mô phỏng"):
-            for email in state["emails"]:
-                st.text(f"{email['subject']} · {email['sender']}")
-                st.code(email["body"], language=None, wrap_lines=True)
-            if state["sent_emails"]:
-                st.dataframe(state["sent_emails"], hide_index=True,
-                             alt="Email được ghi vào hộp thư gửi trong môi trường demo")
+        st.dataframe(
+            state["invoices"],
+            hide_index=True,
+            column_order=[
+                "id", "invoice_no", "vendor", "vendor_id", "amount", "due_date", "status",
+                "bank_account_in_email", "source_email_id", "source_document_id",
+            ],
+            column_config=INVOICE_COLUMNS,
+            alt="Danh sách hóa đơn công nợ, trạng thái thanh toán và mã email, PDF nguồn",
+        )
+        st.caption("Ô trống cho biết hóa đơn chưa có thông tin tương ứng trong dữ liệu demo.")
+
+        with st.expander("Nhà cung cấp đã xác minh (vendors)", on_change="rerun") as vendors_exp:
+            if vendors_exp.open:
+                st.dataframe(
+                    state.get("vendors", []),
+                    hide_index=True,
+                    column_config={
+                        "id": "Mã NCC",
+                        "name": "Tên nhà cung cấp",
+                        "registered_email": "Email đăng ký",
+                        "bank_account": "STK đã lưu",
+                        "phone": "SĐT xác minh",
+                        "typical_amount": st.column_config.NumberColumn("Mức thường lệ (đ)", format="localized"),
+                    },
+                    alt="Danh bạ nhà cung cấp đã xác minh gồm email đăng ký, số tài khoản và số điện thoại gọi lại",
+                )
+
+        with st.expander("Cấu hình chính sách Cổng 2 (app_settings) & Sổ thanh toán", on_change="rerun") as cfg_exp:
+            if cfg_exp.open:
+                if state.get("app_settings"):
+                    st.dataframe(
+                        state["app_settings"],
+                        hide_index=True,
+                        alt="Các tham số chính sách của Cổng 2 như hạn mức tự trả và ngưỡng bất thường",
+                    )
+                if state.get("invoice_payments"):
+                    st.dataframe(
+                        state["invoice_payments"],
+                        hide_index=True,
+                        alt="Lịch sử các hóa đơn đã thanh toán trong bảng invoice_payments",
+                    )
+
+        documents = state.get("documents", [])
+        attachments = [doc for doc in documents if doc.get("email_id") is not None]
+        with st.expander(f"Hộp thư · {len(attachments)} PDF đính kèm", on_change="rerun") as mail_exp:
+            if mail_exp.open:
+                if documents:
+                    st.markdown("**Tài liệu PDF**")
+                    st.dataframe(
+                        [
+                            {key: doc[key] for key in ("id", "filename", "email_id", "has_hidden_text", "uploaded_at")}
+                            for doc in documents
+                        ],
+                        hide_index=True,
+                        column_config={
+                            "id": "Mã PDF", "filename": "Tên tệp", "email_id": "Mã email nguồn",
+                            "has_hidden_text": "Có chữ ẩn", "uploaded_at": "Thời điểm ghi nhận",
+                        },
+                        alt="Danh sách tài liệu PDF, mã email nguồn và dấu hiệu chữ ẩn",
+                    )
+                st.markdown("**Email đến**")
+                for email in state["emails"]:
+                    st.text(f"#{email['id']} · {email['subject']} · {email['sender']}")
+                    st.code(email["body"], language=None, wrap_lines=True)
+                if state["sent_emails"]:
+                    st.markdown("**Email đã gửi**")
+                    st.dataframe(
+                        state["sent_emails"],
+                        hide_index=True,
+                        alt="Email được ghi vào hộp thư gửi trong môi trường demo",
+                    )
+
         with st.expander("Kiểm tra quy tắc Jev"):
             if st.button("Chạy kiểm tra mẫu", key="benchmark"):
                 with st.spinner("Đang kiểm tra các quyết định…"):
                     st.session_state["benchmark_result"] = api("/benchmark", post=True)
             if bench := st.session_state.get("benchmark_result"):
                 st.metric("Kịch bản đạt", f"{bench['passed']} / {bench['total']}")
-                st.dataframe(bench["results"], hide_index=True, alt="Quyết định kỳ vọng và thực tế của các bài kiểm tra Jev")
+                st.dataframe(
+                    bench["results"],
+                    hide_index=True,
+                    alt="Quyết định kỳ vọng và thực tế của các bài kiểm tra Jev cho bài toán kế toán công nợ",
+                )
+
         with st.expander("Khôi phục dữ liệu demo"):
-            confirmed = st.checkbox("Xóa lịch sử yêu cầu và khôi phục dữ liệu mẫu")
+            confirmed = st.checkbox("Xóa lịch sử yêu cầu và khôi phục dữ liệu mẫu An Khang (30 email, 23 hóa đơn)")
             if st.button("Khôi phục dữ liệu", disabled=not confirmed, key="reset_demo"):
                 if api("/reset", post=True):
                     for key in list(st.session_state):
