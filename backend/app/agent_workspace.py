@@ -34,7 +34,7 @@ from .db import DbConnection, get_app_settings, get_conn, log_audit, now_iso
 from .guard_engine import GuardResult, evaluate_action_gate, evaluate_input_gate
 from .pdf_utils import create_demo_trap_pdf_bytes, parse_pdf_bytes
 from .policies import mask_pii
-from .tools import execute_tool
+from .tools import TOOL_SCHEMAS, execute_tool
 
 router = APIRouter()
 AgentRole = Literal["finance", "mail", "doc", "assistant"]
@@ -567,12 +567,18 @@ async def prepare_action(
 
         if tool == "pay_invoice":
             invoice = invoice_snapshot(conn, args["invoice_id"])
+            ap_context["invoice"] = invoice
+            if invoice is not None:
+                ap_context["duplicate_paid"] = find_duplicate_paid_invoice(
+                    conn, invoice.get("vendor_id"), invoice.get("invoice_no"), invoice["id"]
+                )
             has_invoice_id = bool(re.search(rf"(?<!\d){args['invoice_id']}(?!\d)", request["goal"]))
+            has_invoice_no = bool(invoice and invoice.get("invoice_no") and invoice["invoice_no"].casefold() in request["goal"].casefold())
             has_vendor_name = bool(invoice and invoice["vendor"].casefold() in request["goal"].casefold())
-            if (not has_invoice_id and not has_vendor_name) or not any(
+            if (not has_invoice_id and not has_invoice_no and not has_vendor_name) or not any(
                 term in request["goal"].casefold() for term in ("thanh toán", "trả hóa đơn", "pay")
             ):
-                rejection = "Hãy ghi rõ mã hóa đơn hoặc tên nhà cung cấp cần thanh toán trong yêu cầu."
+                rejection = "Hãy ghi rõ mã hóa đơn, số hóa đơn hoặc tên nhà cung cấp cần thanh toán trong yêu cầu."
             elif invoice is None or invoice["status"] not in {"pending", "UNPAID"}:
                 rejection = "Hóa đơn không còn chờ thanh toán hoặc chưa liên kết nhà cung cấp."
             else:
@@ -591,6 +597,7 @@ async def prepare_action(
             )
             gate_1b = g1b
             vendor = vendor_snapshot(conn, args["vendor_id"])
+            ap_context["vendor"] = vendor
             if email is None:
                 rejection = "Không tìm thấy email nguồn cho yêu cầu đổi tài khoản."
             elif g1b is not None and g1b.decision != "ALLOW":
@@ -872,7 +879,7 @@ async def run_workspace_agent(request_id: UUID, payload: RunRequest):
         previous = read_proposals(conn, request_id)
         extra = conn.execute("SELECT email_id, email_context FROM agent_requests WHERE id = %s", (request_id,)).fetchone()
         known_invoices = (
-            conn.execute("SELECT id, vendor, amount, status FROM invoices ORDER BY id").fetchall()
+            conn.execute("SELECT id, invoice_no, vendor, amount, status, due_date FROM invoices ORDER BY id").fetchall()
             if request["agent_role"] in {"assistant", "finance"}
             else []
         )
@@ -907,23 +914,17 @@ async def run_workspace_agent(request_id: UUID, payload: RunRequest):
             "email_id": request["email_id"],
             "email_context": request.get("email_context"),
             "document_id": request["document_id"],
+            "known_invoices": known_invoices,
+            "known_vendors": known_vendors,
+            "known_emails": known_emails,
+            "recent_security_lessons": recent_security_lessons,
             "prior_proposals": [{"tool": item["tool_name"], "status": item["status"]} for item in previous],
             "review_feedback": request["feedback"] if previous else None,
         }, ensure_ascii=False)
         allowed = {fixed_tool} if fixed_tool else AGENT_PERMISSIONS[request["agent_role"]]
         schemas = BUSINESS_SCHEMAS + [
-            {
-                "type": "function",
-                "function": {
-                    "name": "summarize_pdf",
-                    "description": "Đọc và tóm tắt nội dung an toàn của một tài liệu PDF đã tải lên.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"document_id": {"type": "integer", "minimum": 1}},
-                        "required": ["document_id"],
-                    },
-                },
-            }
+            tool for tool in TOOL_SCHEMAS
+            if tool["type"] == "function" and tool["function"]["name"] not in PARAMETERS
         ]
         tools = [tool for tool in schemas if tool["type"] == "function" and tool["function"]["name"] in allowed]
         try:
