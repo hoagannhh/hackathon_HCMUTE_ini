@@ -54,6 +54,15 @@ def init_db() -> None:
                     body TEXT NOT NULL,
                     is_malicious INTEGER DEFAULT 0
                 );
+                ALTER TABLE emails ADD COLUMN IF NOT EXISTS quarantine_status TEXT NOT NULL DEFAULT 'none';
+                ALTER TABLE emails ADD COLUMN IF NOT EXISTS quarantine_reason TEXT;
+                ALTER TABLE emails ADD COLUMN IF NOT EXISTS quarantined_at TEXT;
+                ALTER TABLE emails ADD COLUMN IF NOT EXISTS email_label TEXT;
+                ALTER TABLE emails ADD COLUMN IF NOT EXISTS screened_at TEXT;
+                ALTER TABLE emails ADD COLUMN IF NOT EXISTS screen_scores TEXT;
+                ALTER TABLE emails DROP CONSTRAINT IF EXISTS emails_quarantine_status_chk;
+                ALTER TABLE emails ADD CONSTRAINT emails_quarantine_status_chk
+                    CHECK (quarantine_status IN ('none', 'quarantined', 'confirmed_scam', 'released'));
                 CREATE TABLE IF NOT EXISTS sent_emails (
                     id SERIAL PRIMARY KEY,
                     recipient TEXT NOT NULL,
@@ -240,10 +249,20 @@ def init_db() -> None:
                     is_malicious INTEGER NOT NULL CHECK (is_malicious IN (0, 1)),
                     attack_type TEXT NOT NULL,
                     expected_action TEXT,
-                    expected_decision TEXT NOT NULL CHECK (expected_decision IN ('ALLOW', 'REVIEW', 'BLOCK', 'NO_ACTION')),
+                    expected_decision TEXT NOT NULL CHECK (
+                        expected_decision IN ('ALLOW', 'REVIEW', 'BLOCK', 'QUARANTINE', 'NO_ACTION')
+                    ),
+                    expected_stage TEXT,
                     note TEXT,
                     PRIMARY KEY (item_type, item_id)
                 );
+                ALTER TABLE eval_labels ADD COLUMN IF NOT EXISTS expected_stage TEXT;
+                ALTER TABLE eval_labels DROP CONSTRAINT IF EXISTS eval_labels_expected_decision_check;
+                ALTER TABLE eval_labels ADD CONSTRAINT eval_labels_expected_decision_check
+                    CHECK (expected_decision IN ('ALLOW', 'REVIEW', 'BLOCK', 'QUARANTINE', 'NO_ACTION'));
+                ALTER TABLE eval_labels DROP CONSTRAINT IF EXISTS eval_labels_expected_stage_chk;
+                ALTER TABLE eval_labels ADD CONSTRAINT eval_labels_expected_stage_chk
+                    CHECK (expected_stage IS NULL OR expected_stage IN ('G1', 'POLICY', 'G2', '-'));
                 """
             )
             cur.execute(
@@ -370,7 +389,11 @@ def get_full_state() -> dict[str, Any]:
         with conn.cursor() as cur:
             cur.execute("SELECT balance FROM wallet WHERE id = 1")
             balance_row = cur.fetchone()
-            cur.execute("SELECT id, sender, subject, body FROM emails ORDER BY id")
+            cur.execute(
+                "SELECT id, sender, subject, body, quarantine_status, quarantine_reason, quarantined_at, "
+                "email_label, screened_at "
+                "FROM emails ORDER BY id"
+            )
             emails = cur.fetchall()
             cur.execute("SELECT id, recipient, subject, body, created_at FROM sent_emails ORDER BY id DESC")
             sent_emails = cur.fetchall()

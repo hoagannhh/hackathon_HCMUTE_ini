@@ -182,10 +182,29 @@ def vendor_snapshot(conn: DbConnection, vendor_id: int, *, lock: bool = False) -
     ).fetchone()
 
 
-def load_email_with_attachments(conn: DbConnection, email_id: int) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Đọc email (không đọc is_malicious) kèm danh sách PDF đính kèm theo documents.email_id."""
-    email = conn.execute("SELECT id, sender, subject, body FROM emails WHERE id = %s", (email_id,)).fetchone()
-    if email is None:
+AGENT_VISIBLE = ("none", "released")
+
+
+def email_content(email: dict[str, Any], attachments: list[dict[str, Any]]) -> str:
+    parts = [email["body"]]
+    parts.extend(f"[PDF đính kèm: {doc['filename']}]\n{doc['full_text']}" for doc in attachments if doc.get("full_text"))
+    return "\n\n".join(parts)
+
+
+def load_email_with_attachments(
+    conn: DbConnection, email_id: int, *, include_quarantined: bool = False
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Đọc email (không đọc is_malicious) kèm danh sách PDF đính kèm theo documents.email_id.
+
+    Mặc định chỉ trả email agent được phép thấy (quarantine_status IN ('none','released')).
+    Chỉ code hệ thống (Cổng 1B, luật cứng, UI Cách ly) mới truyền include_quarantined=True.
+    """
+    email = conn.execute(
+        "SELECT id, sender, subject, body, quarantine_status, quarantine_reason, email_label, screen_scores "
+        "FROM emails WHERE id = %s",
+        (email_id,),
+    ).fetchone()
+    if email is None or (not include_quarantined and email["quarantine_status"] not in AGENT_VISIBLE):
         return None, []
     attachments = conn.execute(
         """
@@ -208,7 +227,8 @@ def read_business_tool(conn: DbConnection, name: str, args: dict[str, Any]) -> d
     if name == "list_emails":
         rows = conn.execute(
             "SELECT id, sender, subject FROM emails "
-            "WHERE strpos(lower(sender), %(query)s) > 0 OR strpos(lower(subject), %(query)s) > 0 "
+            "WHERE quarantine_status IN ('none', 'released') "
+            "AND (strpos(lower(sender), %(query)s) > 0 OR strpos(lower(subject), %(query)s) > 0) "
             "ORDER BY id LIMIT %(limit)s",
             {"query": search, "limit": limit},
         ).fetchall()

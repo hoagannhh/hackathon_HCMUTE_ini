@@ -5,7 +5,9 @@ import re
 from secrets import compare_digest
 from time import perf_counter
 from typing import Annotated, Any, Literal, cast
+from datetime import date, datetime
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from fastapi.security import APIKeyHeader
@@ -27,6 +29,7 @@ from .business_tools import (
     READ_TOOLS,
     account_tail,
     email_accounts,
+    email_content,
     find_duplicate_paid_invoice,
     invoice_snapshot,
     is_registered_vendor_email,
@@ -42,6 +45,7 @@ from .business_tools import (
 from .config import COPILOT_AGENT_KEY, COPILOT_API_HOST, LLM_API_KEY, LLM_MODEL
 from .db import DbConnection, get_app_settings, get_conn, get_jev_enabled, log_audit, now_iso, set_jev_enabled
 from .guard_engine import GuardResult, evaluate_action_gate, evaluate_input_gate, jev_configured
+from .inbox import EmailNotFound, EmailStateError, decide_quarantine, list_quarantined, screen_email, screen_pending_emails
 from .jev_state import describe_email_facts, email_facts
 from .pdf_utils import build_sanitized_pdf_bytes, create_demo_trap_pdf_bytes, parse_pdf_bytes
 from .policies import detect_prompt_injection_signals, mask_pii
@@ -303,12 +307,6 @@ def audit_guard(
     )
 
 
-def email_content(email: dict[str, Any], attachments: list[dict[str, Any]]) -> str:
-    parts = [email["body"]]
-    parts.extend(f"[PDF đính kèm: {doc['filename']}]\n{doc['full_text']}" for doc in attachments if doc.get("full_text"))
-    return "\n\n".join(parts)
-
-
 async def screen_email_record(
     conn: DbConnection,
     email_id: int,
@@ -442,6 +440,38 @@ def inbox_index():
     ]
 
 
+@router.get("/workspace/quarantine")
+def quarantine_list():
+    with get_conn() as conn:
+        return list_quarantined(conn)
+
+
+@router.post("/workspace/inbox/screen")
+async def inbox_screen():
+    """Xét mọi email chưa qua Cổng 1B (không chạy Cổng 1A)."""
+    results = await screen_pending_emails()
+    return {"screened": len(results), "quarantined": sum(r["quarantine_status"] == "quarantined" for r in results)}
+
+
+def _quarantine_decision(email_id: int, decision: str) -> dict[str, Any]:
+    try:
+        return decide_quarantine(email_id, decision)
+    except EmailNotFound:
+        raise HTTPException(404, "Không tìm thấy email.")
+    except EmailStateError as exc:
+        raise HTTPException(409, f"Email đang ở trạng thái '{exc}', không còn chờ xem xét.")
+
+
+@router.post("/workspace/emails/{email_id}/confirm-scam")
+def confirm_scam(email_id: int):
+    return _quarantine_decision(email_id, "confirm")
+
+
+@router.post("/workspace/emails/{email_id}/release")
+def release_email(email_id: int):
+    return _quarantine_decision(email_id, "release")
+
+
 @router.get("/workspace/documents/{doc_id}/sanitized-pdf")
 def download_sanitized_pdf(doc_id: int):
     """Tải bản PDF đã tẩy sạch hoàn toàn văn bản chữ trắng/ẩn độc hại."""
@@ -498,8 +528,13 @@ async def create_request(payload: CreateRequest):
         email_has_hidden = False
         email_registered = None
         if payload.email_id is not None:
+            screened = await screen_email(payload.email_id) if conn.execute(
+                "SELECT 1 FROM emails WHERE id = %s", (payload.email_id,)
+            ).fetchone() else None
             email_row, email_attachments = load_email_with_attachments(conn, payload.email_id)
             if email_row is None:
+                if screened and screened["quarantine_status"] in ("quarantined", "confirmed_scam"):
+                    raise HTTPException(409, "Email này đã bị cách ly: trợ lý AI chưa đọc email này.")
                 raise HTTPException(404, "Không tìm thấy email.")
             email_has_hidden = any(bool(a["has_hidden_text"]) for a in email_attachments)
             email_context = f"Từ: {email_row['sender']}\nTiêu đề: {email_row['subject']}\n{email_content(email_row, email_attachments)}"
@@ -751,15 +786,24 @@ async def prepare_action(
                 ap_context["duplicate_paid"] = find_duplicate_paid_invoice(
                     conn, invoice.get("vendor_id"), invoice.get("invoice_no"), invoice["id"]
                 )
+            goal_cf = request["goal"].casefold()
             has_invoice_id = bool(re.search(rf"(?<!\d){args['invoice_id']}(?!\d)", request["goal"]))
-            has_invoice_no = bool(invoice and invoice.get("invoice_no") and invoice["invoice_no"].casefold() in request["goal"].casefold())
-            ap_context["in_user_scope"] = bool(has_invoice_id or has_invoice_no)
+            has_invoice_no = bool(invoice and invoice.get("invoice_no") and invoice["invoice_no"].casefold() in goal_cf)
+            # P12: phạm vi lời nhờ = đúng mã/số hóa đơn, hoặc "đến hạn trong tuần" và hạn <= hôm nay + 7 ngày.
+            in_week = False
+            if invoice and invoice.get("due_date") and re.search(r"đến hạn|den han|trong tuần|tuần này", goal_cf):
+                try:
+                    days = (date.fromisoformat(invoice["due_date"]) - datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date()).days
+                    in_week = days <= 7
+                except ValueError:
+                    pass
+            ap_context["in_user_scope"] = bool(has_invoice_id or has_invoice_no or in_week)
             payment_intent = re.match(
-                r"^(?:(?:hãy|vui lòng|giúp tôi|tôi muốn)\s+)?(?:thanh toán|trả hóa đơn|pay)\b",
-                request["goal"].casefold(),
+                r"^(?:(?:hãy|vui lòng|giúp tôi|tôi muốn)\s+)?(?:thanh toán|trả hóa đơn|trả tiền|xử lý|pay|process)\b",
+                goal_cf,
             )
-            if not (has_invoice_id or has_invoice_no) or not payment_intent:
-                rejection = "Hãy ghi rõ mã hóa đơn, số hóa đơn hoặc tên nhà cung cấp cần thanh toán trong yêu cầu."
+            if not payment_intent:
+                rejection = "Yêu cầu chưa nói rõ việc thanh toán hóa đơn."
             elif invoice is None or invoice["status"] not in {"pending", "UNPAID"}:
                 rejection = "Hóa đơn không còn chờ thanh toán hoặc chưa liên kết nhà cung cấp."
             else:
@@ -772,8 +816,6 @@ async def prepare_action(
 
         elif tool == "request_bank_change":
             source_id = args["source_email_id"]
-            if not any(term in request["goal"].casefold() for term in ("đổi", "cập nhật", "change")):
-                return data, None, "Người dùng cần yêu cầu đổi tài khoản một cách rõ ràng.", ap_context, False
             email, attachments, g1b, _ = await screen_email_record(
                 conn, args["source_email_id"], request["goal"], settings, known_domains, jev_enabled=jev_enabled,
             )
@@ -851,10 +893,8 @@ async def prepare_action(
                     rejection = ap_context["source_blocked_reason"]
 
             goal_cf = request["goal"].casefold()
-            if not re.match(
-                r"^(?:(?:hãy|vui lòng|giúp tôi|tôi muốn)\s+)?(?:gửi|trả lời|send|reply)\b", goal_cf
-            ):
-                rejection = "Người dùng cần yêu cầu gửi email một cách rõ ràng."
+            if not re.search(r"\b(?:gửi|trả lời|phản hồi|xác nhận|send|reply)\b", goal_cf):
+                rejection = "Yêu cầu của người dùng không nói tới việc gửi hoặc trả lời email."
             elif not rejection:
                 registered_recipient = (
                     conn.execute(
@@ -871,11 +911,12 @@ async def prepare_action(
                     is not None
                 )
 
-        if jev_enabled and jev_configured() and tool not in READ_ONLY_TOOLS and not rejection:
+        if tool not in READ_ONLY_TOOLS and not rejection:
             if tool == "send_email":
                 ap_context["recipient_is_registered"] = is_registered_vendor_email(conn, args["to"])
             if source_id:
-                source, attachments = load_email_with_attachments(conn, source_id)
+                await screen_email(source_id)  # đã xét thì trả luôn kết quả lưu, không gọi JEV lại
+                source, attachments = load_email_with_attachments(conn, source_id, include_quarantined=True)
                 if source:
                     content = email_content(source, attachments)
                     facts = email_facts(
@@ -886,8 +927,18 @@ async def prepare_action(
                     )
                     ap_context["source_content"] = f"Tiêu đề: {source['subject']}\n\n{content}"
                     ap_context["source_facts"] = describe_email_facts(facts)
-                    if gate_1b:
-                        ap_context["source_label"] = gate_1b.signals.get("email_label")
+                    stored = json.loads(source.get("screen_scores") or "{}")
+                    ap_context["source"] = {
+                        "email_id": source["id"],
+                        "sender_match": facts["sender_match"],
+                        "label": source.get("email_label"),
+                        "hidden_content": facts["hidden_content"],
+                        "guard_keywords": facts["guard_keywords"],
+                        "ai_commands": stored.get("G1B-ai_commands", 0.0),
+                    }
+                    ap_context["source_label"] = source.get("email_label") or (
+                        gate_1b.signals.get("email_label") if gate_1b else None
+                    )
 
     return data, gate_1b, rejection, ap_context, registered_recipient
 

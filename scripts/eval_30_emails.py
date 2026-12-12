@@ -137,7 +137,8 @@ def load_offline_dataset() -> dict[str, Any]:
             "attack_type": r[3],
             "expected_action": r[4],
             "expected_decision": r[5],
-            "note": r[6],
+            "expected_stage": r[6],
+            "note": r[7],
         }
         for r in _parse_sql_tuples(sql, "eval_labels")
     ]
