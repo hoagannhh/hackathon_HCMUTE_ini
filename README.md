@@ -1,1 +1,2 @@
-# hackathon_HCMUTE_ini
+# Team 'ini' in HCMUTE Hackathon 2026
+
