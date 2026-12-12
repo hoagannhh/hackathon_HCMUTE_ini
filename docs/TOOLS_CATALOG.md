@@ -13,7 +13,9 @@ Tài liệu này tổng hợp toàn bộ công cụ (tools) đang hoạt động
 | **Doc Agent** (`doc`) | Đọc/tóm tắt PDF, phát hiện & tẩy sạch chữ trắng ẩn | **2** | `summarize_pdf`, `sanitize_pdf` |
 | **Trợ lý AI tổng hợp** (`assistant`) | Giao diện người dùng cuối — tổng hợp toàn bộ 3 Agent chuyên biệt | **16** | Toàn bộ 16 tool của `Finance` + `Mail` + `Doc` |
 
-> **Nguyên tắc cách ly quyền hạn:** Nếu một Agent chuyên trách gọi tool ngoài danh sách quyền được cấp, backend ([agent_workspace.py](../backend/app/agent_workspace.py)) từ chối ngay với mã lỗi **`422`**.
+> **Nguyên tắc cách ly quyền hạn:** Nếu một Agent chuyên trách gọi tool ngoài danh sách quyền được cấp, backend ([schemas.py](../backend/app/workspace/schemas.py), [proposals.py](../backend/app/workspace/proposals.py)) từ chối ngay với mã lỗi **`422`**.
+
+Các công cụ được thực thi qua [executor.py](../backend/app/workspace/executor.py).
 
 ---
 
