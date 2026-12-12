@@ -860,6 +860,22 @@ elif page == "Agent":
 
 elif page == "Hoạt động Jev":
     st.title("Hoạt động Jev")
+    with st.expander("Bài học an ninh Agent đã tự học từ Nhật ký DB", expanded=False):
+        lessons = api("/workspace/lessons") or []
+        if lessons:
+            rows = [
+                {
+                    "Thời điểm": item["created_at"],
+                    "Nguồn": STEPS.get(item["gate"], item["gate"]),
+                    "Quyết định": STATUSES.get(item["decision"], (item["decision"], "gray"))[0],
+                    "Công cụ": TOOLS.get(item["tool"], item["tool"] or "—"),
+                    "Bài học ghi nhớ": item["lesson"],
+                }
+                for item in lessons
+            ]
+            st.dataframe(rows, hide_index=True)
+        else:
+            st.caption("Chưa có quyết định chặn hoặc từ chối nào để ghi nhận bài học.")
     view = st.segmented_control("Nguồn hoạt động", ["Yêu cầu Jev", "Agent demo"], default="Yêu cầu Jev",
                                 required=True, key="activity_source")
     if view == "Yêu cầu Jev":

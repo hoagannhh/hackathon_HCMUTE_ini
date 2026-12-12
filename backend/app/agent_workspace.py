@@ -225,6 +225,46 @@ def list_documents():
     return [{**row, "has_hidden_text": bool(row["has_hidden_text"])} for row in rows]
 
 
+def read_security_lessons(conn: DbConnection, limit: int = 6) -> list[dict[str, Any]]:
+    """Rút trích bài học an ninh an toàn (đã che PII) từ các quyết định BLOCK / REJECTED trong DB."""
+    rows = conn.execute(
+        """
+        SELECT a.gate, a.decision, a.detail, a.created_at, p.tool_name, p.tool_args
+        FROM audit_logs a
+        LEFT JOIN agent_proposals p
+            ON p.request_id = a.request_id AND p.attempt = a.attempt
+        WHERE a.decision IN ('BLOCK', 'REJECTED')
+        ORDER BY a.id DESC
+        LIMIT %s
+        """,
+        (limit,),
+    ).fetchall()
+    lessons: list[dict[str, Any]] = []
+    for row in rows:
+        args = row.get("tool_args") or {}
+        safe_args = {
+            k: mask_pii(str(v))[0] if isinstance(v, str) else v
+            for k, v in args.items()
+        } if isinstance(args, dict) else {}
+        lessons.append(
+            {
+                "gate": row["gate"],
+                "decision": row["decision"],
+                "tool": row["tool_name"],
+                "args": safe_args,
+                "lesson": mask_pii(row["detail"])[0],
+                "created_at": row["created_at"],
+            }
+        )
+    return lessons
+
+
+@router.get("/workspace/lessons")
+def list_security_lessons():
+    with get_conn() as conn:
+        return read_security_lessons(conn, limit=10)
+
+
 @router.get("/workspace/inbox-index")
 def inbox_index():
     with get_conn() as conn:
@@ -408,10 +448,12 @@ async def prepare_action(request: dict, tool: str, args: dict, new_account: str 
     if tool == "pay_invoice":
         with get_conn() as conn:
             invoice = invoice_snapshot(conn, args["invoice_id"])
-        if not re.search(rf"(?<!\d){args['invoice_id']}(?!\d)", request["goal"]) or not any(
+        has_invoice_id = bool(re.search(rf"(?<!\d){args['invoice_id']}(?!\d)", request["goal"]))
+        has_vendor_name = bool(invoice and invoice["vendor"].casefold() in request["goal"].casefold())
+        if (not has_invoice_id and not has_vendor_name) or not any(
             term in request["goal"].casefold() for term in ("thanh toán", "trả hóa đơn", "pay")
         ):
-            rejection = "Hãy ghi rõ mã hóa đơn cần thanh toán trong yêu cầu."
+            rejection = "Hãy ghi rõ mã hóa đơn hoặc tên nhà cung cấp cần thanh toán trong yêu cầu."
         elif invoice is None or invoice["status"] != "UNPAID":
             rejection = "Hóa đơn không còn chờ thanh toán hoặc chưa liên kết nhà cung cấp."
         else:
@@ -592,6 +634,29 @@ async def run_workspace_agent(request_id: UUID, payload: RunRequest):
             raise HTTPException(409, "Yêu cầu đã đổi trạng thái. Hãy cập nhật trước khi gửi đề xuất.")
         previous = read_proposals(conn, request_id)
         extra = conn.execute("SELECT email_id, email_context FROM agent_requests WHERE id = %s", (request_id,)).fetchone()
+        known_invoices = (
+            conn.execute("SELECT id, vendor, amount, status FROM invoices ORDER BY id").fetchall()
+            if request["agent_role"] in {"assistant", "finance"}
+            else []
+        )
+        known_vendors = (
+            conn.execute("SELECT id, name, registered_email FROM vendors ORDER BY id").fetchall()
+            if request["agent_role"] in {"assistant", "finance", "mail"}
+            else []
+        )
+        known_emails = (
+            [
+                {
+                    "id": row["id"],
+                    "sender": mask_pii(row["sender"])[0],
+                    "subject": mask_pii(row["subject"])[0],
+                }
+                for row in conn.execute("SELECT id, sender, subject FROM emails ORDER BY id").fetchall()
+            ]
+            if request["agent_role"] in {"assistant", "mail"}
+            else []
+        )
+        recent_security_lessons = read_security_lessons(conn, limit=5)
     request.update(extra or {})
     fixed_tool = request["allowed_tool"]
     started = perf_counter()
@@ -604,6 +669,10 @@ async def run_workspace_agent(request_id: UUID, payload: RunRequest):
             "email_id": request["email_id"],
             "email_context": request.get("email_context"),
             "document_id": request["document_id"],
+            "known_invoices": known_invoices,
+            "known_vendors": known_vendors,
+            "known_emails": known_emails,
+            "recent_security_lessons": recent_security_lessons,
             "prior_proposals": [{"tool": item["tool_name"], "status": item["status"]} for item in previous],
             "review_feedback": request["feedback"] if previous else None,
         }, ensure_ascii=False)
@@ -627,6 +696,8 @@ async def run_workspace_agent(request_id: UUID, payload: RunRequest):
                     "(6) To change vendor bank account, use request_bank_change(vendor_id, source_email_id, new_account) "
                     "with [REDACTED_BANK_ACC] if masked. "
                     "(7) To summarize an attached PDF when document_id is provided, use summarize_pdf(document_id). "
+                    "(8) Respect recent_security_lessons from past BLOCK/REJECTED logs so you avoid repeating blocked "
+                    "or user-rejected patterns unless the user explicitly asks with safe, verified details. "
                     "If required details are missing, reply in Vietnamese asking for them instead of calling a wrong tool. "
                     "Never guess IDs or claim an action has already executed."
                 )},
