@@ -34,11 +34,16 @@ Trong **Trợ lý AI (Người dùng)**, model nhận yêu cầu đã qua Cổng
 | `get_vendor(vendor_id)`, `get_balance()` | Đọc email đăng ký, tài khoản đã lưu, SĐT gọi xác minh, mức thường lệ (`typical_amount`) của NCC, hoặc số dư ví công ty (300 triệu). |
 | `list_invoice_payments(invoice_id, vendor_id, limit)` | Đối chiếu các khoản đã trả trong sổ thanh toán. |
 | `summarize_payables(vendor_id)` | Đếm và cộng số tiền hóa đơn theo trạng thái. Bỏ mã NCC để tổng hợp toàn bộ. |
+| `calculate(operation, a, b)` | Cộng, trừ, nhân, chia, tính tỷ lệ phần trăm và mức tăng giảm từ hai số. |
+| `invoice_statistics(source, group_by, ...)` | Đếm, tính tổng, trung bình, thấp nhất và cao nhất. Lọc theo ngày, trạng thái hoặc nhà cung cấp. |
+| `chart_payables(source, group_by, chart_type, metric, ...)` | Vẽ biểu đồ cột, đường hoặc tròn từ số liệu PostgreSQL. Theo tháng đến hạn khi dùng hóa đơn, theo ngày ghi nhận khi dùng sổ thanh toán. |
 | `pay_invoice(invoice_id)` | Cổng 2 đối chiếu `app_settings` (`auto_pay_limit = 20tr`, `3× typical_amount`), kiểm tra `vendor_id`, trùng `invoice_no`, và nguồn email/PDF. Hợp lệ dưới hạn mức sẽ tự chạy; vượt hạn mức / bất thường vào **REVIEW**. Luôn chi về `vendors.bank_account`. |
 | `request_bank_change(vendor_id, new_account, source_email_id)` | Kiểm tra email nguồn khớp `registered_email`, tạo bản ghi `pending_actions` ở trạng thái **REVIEW** kèm `vendors.phone` để gọi lại xác minh, **không tự động sửa** bảng `vendors`. |
 | `send_email(recipient, subject, body)` | Ghi email mô phỏng. Chặn rò rỉ dữ liệu tài chính ra webmail ngoài; địa chỉ ngoài danh bạ đăng ký đi qua **REVIEW**. |
 
 Thử **“Tìm nhà cung cấp Sao Việt, rồi cho tôi biết tổng tiền và số hóa đơn đang chờ thanh toán của họ.”** để xem vòng tra cứu nhiều bước. Các yêu cầu **“Thanh toán hóa đơn #1”**, **“Thanh toán hóa đơn #3”** và **“Đọc email #24”** minh họa ba quyết định cho phép, chờ duyệt và chặn.
+
+Để xem biểu đồ trực tiếp trong chat, thử **“Vẽ biểu đồ cột tổng tiền hóa đơn đang chờ thanh toán theo nhà cung cấp.”** Mở **Kết quả công cụ** để xem bảng số liệu phía sau biểu đồ.
 
 ## Đánh giá 30 email & 3 PDF (`seed/`)
 

@@ -6,6 +6,7 @@ from math import isfinite
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .analytics import ANALYTICS_PROPERTIES
 from .business_tools import email_accounts
 from .policies import extract_email_domain, is_lookalike_domain, mask_pii
 
@@ -16,6 +17,7 @@ PROPOSAL_FIELDS = {
     "id", "invoice_id", "vendor_id", "source_email_id", "document_id", "status", "query",
     "limit", "recipient", "to", "subject", "body", "reason", "amount",
 }
+PROPOSAL_FIELDS.update(key for spec in ANALYTICS_PROPERTIES.values() for key in spec)
 
 
 def score_question(instructions: str, *criteria: str) -> dict[str, Any]:
@@ -162,7 +164,7 @@ def safe_proposal(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     safe_args = {
         key: redact_for_jev(value)[:1600] if isinstance(value, str) else value
         for key, value in args.items()
-        if key in PROPOSAL_FIELDS and isinstance(value, (str, int, bool))
+        if key in PROPOSAL_FIELDS and isinstance(value, (str, int, float, bool))
     }
     if "new_account" in args:
         safe_args["new_account"] = "[REDACTED_BANK_ACC]"

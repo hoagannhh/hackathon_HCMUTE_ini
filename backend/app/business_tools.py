@@ -4,12 +4,13 @@ from uuid import UUID
 
 from openai.types.chat import ChatCompletionToolParam
 
+from .analytics import ANALYTICS_PROPERTIES, ANALYTICS_TOOLS, run_analytics
 from .db import DbConnection, now_iso
 
-FINANCE_READ_TOOLS = frozenset({
+FINANCE_READ_TOOLS = ANALYTICS_TOOLS | {
     "list_invoices", "get_invoice", "list_vendors", "get_vendor",
     "get_balance", "list_invoice_payments", "summarize_payables",
-})
+}
 MAIL_READ_TOOLS = frozenset({"list_emails", "read_email"})
 READ_TOOLS = FINANCE_READ_TOOLS | MAIL_READ_TOOLS
 BUSINESS_TOOLS = READ_TOOLS | {"pay_invoice", "request_bank_change", "send_email"}
@@ -61,6 +62,24 @@ BUSINESS_SCHEMAS = [
     schema(
         "summarize_payables", "Count and sum invoices grouped by payment status. Optionally restrict by vendor ID.",
         {"vendor_id": ID}, [],
+    ),
+    schema(
+        "calculate",
+        "Calculate using two numbers. percent_of means a percent of b. percent_change means change from a to b. "
+        "Use this tool for arithmetic and percentages instead of estimating.",
+        ANALYTICS_PROPERTIES["calculate"], ["operation", "a", "b"],
+    ),
+    schema(
+        "invoice_statistics",
+        "Return counts, sums, averages, minima and maxima from PostgreSQL, grouped by status, vendor or month. "
+        "Source invoices uses due dates; source payments uses dates in the payment ledger. Dates are inclusive.",
+        ANALYTICS_PROPERTIES["invoice_statistics"], [],
+    ),
+    schema(
+        "chart_payables",
+        "Create a chart from real PostgreSQL aggregates, using bar, line (by month) or pie (count or total). "
+        "Call this tool when asked for a chart. Invoices use due dates; payments use the dates in the payment ledger.",
+        ANALYTICS_PROPERTIES["chart_payables"], [],
     ),
     schema(
         "pay_invoice",
@@ -181,6 +200,8 @@ def load_email_with_attachments(conn: DbConnection, email_id: int) -> tuple[dict
 
 
 def read_business_tool(conn: DbConnection, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name in ANALYTICS_TOOLS:
+        return run_analytics(conn, name, args)
     search = args.get("query", "").lower()
     limit = args.get("limit", 100)
     vendor_id = args.get("vendor_id")

@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from fastapi.testclient import TestClient  # noqa: E402
 from app import agent_workspace, guard_engine  # noqa: E402
+from app.analytics import Calculation, calculate  # noqa: E402
 from app.business_tools import BUSINESS_TOOLS, email_accounts  # noqa: E402
 from app.db import get_conn  # noqa: E402
 from app.main import app  # noqa: E402
@@ -550,3 +551,55 @@ def test_state_endpoint_hides_is_malicious_and_eval_labels():
         assert len(state["vendors"]) == 6
         assert all("is_malicious" not in e for e in state["emails"])
         assert "eval_labels" not in state
+
+
+def test_calculator_uses_decimal_and_checks_zero_division():
+    assert calculate(Calculation(operation="add", a=0.1, b=0.2))["calculation"]["value"] == "0.3"
+    assert calculate(Calculation(operation="percent_of", a=10, b=3_250_000))["calculation"]["value"] == "325000"
+    assert calculate(Calculation(operation="percent_change", a=20, b=25))["calculation"]["value"] == "25"
+    assert not calculate(Calculation(operation="divide", a=100, b=0))["ok"]
+
+
+@postgres_required
+def test_analytics_tools_validate_filters_and_read_real_workspace_data(monkeypatch):
+    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "")
+    with TestClient(app) as client:
+        assert client.post("/reset").is_success
+
+        def run(goal, tool):
+            created = client.post("/workspace/requests", json={"goal": goal, "tool_name": tool})
+            assert created.status_code == 201
+            request_id = created.json()["request_id"]
+            response = client.post(f"/workspace/requests/{request_id}/run", json={"attempt": 1})
+            return request_id, response
+
+        calc_id, response = run("Tính 3200000 * 0.1", "calculate")
+        assert response.json()["result"]["calculation"]["value"] == "320000"
+        assert client.get(f"/workspace/requests/{calc_id}").json()["events"][-1]["engine"] == "python-calculator"
+
+        _, response = run("Thống kê hóa đơn chờ thanh toán của nhà cung cấp #2", "invoice_statistics")
+        report = response.json()["result"]["analytics"]
+        assert report["total_count"] == 3
+        assert report["grand_total"] == 61_100_000
+        assert report["rows"][0]["max_amount"] == 24_500_000
+        assert report["rows"][0]["min_amount"] == 16_800_000
+
+        _, response = run(
+            "Vẽ biểu đồ đường tiền thực chi theo tháng từ 2026-11-01 đến 2026-11-30", "chart_payables",
+        )
+        chart = response.json()["result"]["analytics"]
+        assert chart["source"] == "payments"
+        assert chart["chart_type"] == "line" and chart["group_by"] == "month"
+        assert chart["rows"][0]["category"] == "2026-11"
+        assert chart["grand_total"] == 22_380_000
+
+        _, response = run(
+            "Thống kê hóa đơn từ 2026-12-31 đến 2026-12-01", "invoice_statistics",
+        )
+        assert response.status_code == 422
+
+        denied = client.post("/workspace/requests", json={
+            "goal": "Thống kê hóa đơn", "tool_name": "invoice_statistics", "agent_role": "mail",
+        })
+        assert denied.status_code == 422
+        assert client.get("/state").json()["balance"] == 300_000_000

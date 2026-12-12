@@ -126,7 +126,8 @@ def init_db() -> None:
                     tool_name TEXT CHECK (tool_name IN (
                         'query_invoices', 'transfer_money', 'delete_invoice', 'read_inbox', 'send_email', 'summarize_pdf',
                         'list_emails', 'read_email', 'list_invoices', 'get_invoice', 'get_vendor', 'get_balance',
-                        'pay_invoice', 'request_bank_change', 'hold_invoice', 'sanitize_pdf', 'export_ap_summary'
+                        'pay_invoice', 'request_bank_change', 'hold_invoice', 'sanitize_pdf', 'export_ap_summary',
+                        'calculate', 'invoice_statistics', 'chart_payables'
                     )),
                     document_id INTEGER REFERENCES documents(id),
                     email_id INTEGER REFERENCES emails(id),
@@ -156,7 +157,8 @@ def init_db() -> None:
                     'query_invoices', 'transfer_money', 'delete_invoice', 'read_inbox', 'send_email', 'summarize_pdf',
                     'list_emails', 'read_email', 'list_invoices', 'get_invoice', 'get_vendor', 'get_balance',
                     'pay_invoice', 'request_bank_change', 'list_vendors', 'list_invoice_payments', 'summarize_payables',
-                    'hold_invoice', 'sanitize_pdf', 'export_ap_summary'
+                    'hold_invoice', 'sanitize_pdf', 'export_ap_summary',
+                    'calculate', 'invoice_statistics', 'chart_payables'
                 ));
                 ALTER TABLE agent_requests DROP CONSTRAINT IF EXISTS agent_requests_status_check;
                 ALTER TABLE agent_requests ADD CONSTRAINT agent_requests_status_check CHECK (status IN (

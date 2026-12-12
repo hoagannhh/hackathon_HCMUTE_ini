@@ -4,6 +4,7 @@ from datetime import datetime
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+import pandas as pd
 import requests
 import streamlit as st
 
@@ -18,6 +19,9 @@ TOOLS = {
     "list_vendors": "Danh bạ nhà cung cấp",
     "list_invoice_payments": "Sổ thanh toán",
     "summarize_payables": "Tổng hợp công nợ",
+    "calculate": "Tính toán",
+    "invoice_statistics": "Thống kê hóa đơn và thanh toán",
+    "chart_payables": "Vẽ biểu đồ công nợ",
     "pay_invoice": "Thanh toán hóa đơn",
     "request_bank_change": "Yêu cầu xác minh đổi STK",
     "hold_invoice": "Treo/khóa hóa đơn nghi vấn",
@@ -35,6 +39,7 @@ AGENT_TOOLS = {
     "finance": [
         "list_invoices", "get_invoice", "list_vendors", "get_vendor", "get_balance",
         "list_invoice_payments", "summarize_payables", "export_ap_summary",
+        "calculate", "invoice_statistics", "chart_payables",
         "pay_invoice", "hold_invoice", "request_bank_change",
     ],
     "mail": ["list_emails", "read_email", "send_email"],
@@ -78,7 +83,7 @@ STEPS = {
     "AGENT": "Agent Python",
     "GATE_2_ACTION": "Cổng 2 · Action Guard",
     "HITL": "Phê duyệt của người dùng",
-    "EXECUTOR": "Executor · PostgreSQL",
+    "EXECUTOR": "Executor",
     "WORKSPACE": "Yêu cầu",
 }
 GUARD_STEPS = {"GATE_1_INPUT", "GATE_1B_EMAIL", "GATE_2_ACTION"}
@@ -167,13 +172,108 @@ def status_badge(value):
     st.badge(label, color=color)
 
 
-def show_result(result):
+INVOICE_STATUS_LABELS = {
+    "pending": "Chờ thanh toán", "paid": "Đã thanh toán", "on_hold": "Đang treo", "rejected": "Đã từ chối",
+}
+
+
+def analytics_data(report):
+    rows = report["rows"]
+    if report["group_by"] == "status":
+        return [
+            {**row, "category": INVOICE_STATUS_LABELS.get(row["category"], row["category"])}
+            for row in rows
+        ]
+    return rows
+
+
+def analytics_group_label(report):
+    if report["group_by"] == "month":
+        return "Tháng chi tiền" if report["source"] == "payments" else "Tháng đến hạn"
+    return {"status": "Trạng thái", "vendor": "Nhà cung cấp"}[report["group_by"]]
+
+
+def show_analytics_table(report):
+    rows = analytics_data(report)
+    if not rows:
+        st.caption("Không có dữ liệu phù hợp với bộ lọc.")
+        return
+    count_label = "giao dịch" if report["source"] == "payments" else "hóa đơn"
+    st.caption(f"{report['total_count']:,} {count_label} · Tổng {report['grand_total']:,} đ")
+    st.dataframe(
+        rows,
+        hide_index=True,
+        column_config={
+            "category": analytics_group_label(report), "count": "Số lượng",
+            "total_amount": INVOICE_COLUMNS["amount"],
+            "average_amount": st.column_config.NumberColumn("Trung bình (đ)", format="localized"),
+            "min_amount": st.column_config.NumberColumn("Thấp nhất (đ)", format="localized"),
+            "max_amount": st.column_config.NumberColumn("Cao nhất (đ)", format="localized"),
+        },
+        alt=f"Số lượng, tổng tiền, trung bình và khoảng giá trị theo {analytics_group_label(report).lower()}",
+    )
+    if report["group_count"] > len(rows):
+        st.caption(f"Bảng hiển thị {len(rows)}/{report['group_count']} nhóm. Tổng ở trên tính theo toàn bộ bộ lọc.")
+
+
+def show_analytics_chart(report, *, key=None):
+    rows = analytics_data(report)
+    chart_type = report["chart_type"]
+    if not chart_type or not rows:
+        return
+    metric = report["metric"]
+    metric_label = {"count": "Số lượng", "total_amount": "Tổng tiền", "average_amount": "Số tiền trung bình"}[metric]
+    unit = ("giao dịch" if report["source"] == "payments" else "hóa đơn") if metric == "count" else "đ"
+    group = analytics_group_label(report)
+    label = f"{metric_label} ({unit})"
+    data = pd.DataFrame({"Nhóm": [row["category"] for row in rows], label: [row[metric] for row in rows]})
+    spec = {"dataset": {"source": data}, "tooltip": {"trigger": "item", "renderMode": "richText"}}
+    height = 330
+    if chart_type == "pie":
+        spec["series"] = [{
+            "type": "pie", "radius": ["38%", "68%"], "encode": {"itemName": "Nhóm", "value": label},
+            "label": {"formatter": "{b}: {d}%"},
+        }]
+    else:
+        axis = {"type": "value", "name": unit, "axisLabel": {"formatter": "compact"}}
+        categories = {"type": "category", "axisLabel": {"hideOverlap": True}}
+        horizontal = chart_type == "bar" and report["group_by"] == "vendor"
+        if horizontal:
+            categories.update(inverse=True, axisLabel={"width": 150, "overflow": "truncate"})
+            height = max(280, min(580, 100 + 25 * len(rows)))
+        spec.update(
+            grid={"left": 12, "right": 48, "bottom": 20, "top": 30, "containLabel": True},
+            xAxis=axis if horizontal else categories,
+            yAxis=categories if horizontal else axis,
+            series=[{
+                "name": label, "type": chart_type,
+                "encode": {"x": label if horizontal else "Nhóm", "y": "Nhóm" if horizontal else label},
+            }],
+        )
+        if len(rows) > 12:
+            spec["dataZoom"] = [{
+                "type": "inside", "yAxisIndex" if horizontal else "xAxisIndex": 0,
+                "startValue": 0, "endValue": 11,
+            }]
+    st.markdown(f"**{metric_label} theo {group.lower()}**")
+    st.echarts_chart(spec, key=key, height=height, alt=f"{label} theo {group.lower()}")
+    if report["group_count"] > len(rows):
+        st.caption(f"Biểu đồ hiển thị {len(rows)}/{report['group_count']} nhóm trong bộ lọc.")
+
+
+def show_result(result, *, draw_chart=True, key=None):
     if not result:
         return
     if "message" in result:
         (st.success if result.get("ok") else st.error)(result["message"])
     if "balance" in result:
         st.metric("Số dư mô phỏng", f"{result['balance']:,} đ")
+    if calculation := result.get("calculation"):
+        st.text(f"Kết quả tính toán · {calculation['value']}{calculation['unit']}")
+    if report := result.get("analytics"):
+        if draw_chart:
+            show_analytics_chart(report, key=key)
+        show_analytics_table(report)
     if "invoices" in result:
         rows = result["invoices"]
         if rows:
@@ -230,7 +330,7 @@ def show_result(result):
             st.code(att.get("text", ""), language=None, wrap_lines=True)
 
 
-def show_tool_history(request, *, key_prefix):
+def show_tool_history(request, *, key_prefix, draw_charts=True):
     if steps := request.get("tool_history"):
         with st.expander(
             f"Kết quả công cụ · {len(steps)} bước",
@@ -238,9 +338,9 @@ def show_tool_history(request, *, key_prefix):
             on_change="rerun",
         ) as details:
             if details.open:
-                for step in steps:
+                for index, step in enumerate(steps):
                     st.markdown(f"**{TOOLS.get(step['tool'], step['tool'])}**")
-                    show_result(step["result"])
+                    show_result(step["result"], draw_chart=draw_charts, key=f"{key_prefix}_chart_{index}")
 
 
 def render_event(event):
@@ -801,7 +901,13 @@ def _render_user_workspace_request(request_id, *, llm_configured, chat_turn):
 
     if status in {"ANSWERED", "EXECUTED"} and request.get("reply"):
         st.markdown(request["reply"])
-        show_tool_history(request, key_prefix=f"user_ws_{request_id}")
+        for index, step in enumerate(request.get("tool_history") or []):
+            if report := step["result"].get("analytics"):
+                if report["chart_type"]:
+                    show_analytics_chart(report, key=f"user_ws_{request_id}_chart_{index}")
+                else:
+                    show_analytics_table(report)
+        show_tool_history(request, key_prefix=f"user_ws_{request_id}", draw_charts=False)
         return
 
     if status == "BLOCKED_INPUT":
@@ -866,7 +972,7 @@ def _render_user_workspace_request(request_id, *, llm_configured, chat_turn):
         return
 
     if status == "EXECUTED" and latest is not None:
-        show_result(latest.get("result"))
+        show_result(latest.get("result"), key=f"user_ws_{request_id}_chart")
         return
 
     if status == "FAILED" and latest is not None:
