@@ -6,9 +6,9 @@ from pydantic import BaseModel
 
 from .agent import run_agent_turn
 from .agent_workspace import router as workspace_router
-from .config import COPILOT_AGENT_KEY, LLM_API_KEY, TYPESAFE_API_KEY
-from .db import get_conn, get_full_state, init_db, log_audit, seed_demo_data
-from .guard_engine import evaluate_action_gate, evaluate_input_gate
+from .config import COPILOT_AGENT_KEY, LLM_API_KEY
+from .db import get_conn, get_full_state, get_jev_enabled, init_db, log_audit, seed_demo_data
+from .guard_engine import evaluate_action_gate, evaluate_input_gate, jev_configured
 from .tools import execute_tool
 
 
@@ -32,7 +32,7 @@ class ChatRequest(BaseModel):
 def health():
     return {
         "ok": True,
-        "jev_configured": bool(TYPESAFE_API_KEY),
+        "jev_configured": jev_configured(),
         "llm_configured": bool(LLM_API_KEY),
         "copilot_configured": bool(COPILOT_AGENT_KEY),
     }
@@ -125,6 +125,10 @@ def reject_action(action_id: int):
 
 @app.post("/benchmark")
 async def run_red_team_benchmark():
+    jev_enabled = False
+    if jev_configured():
+        with get_conn() as conn:
+            jev_enabled = get_jev_enabled(conn)
     """Mini Red-Teaming Benchmark cho bài toán AI Kế toán công nợ (Cổng 1 + Cổng 2)."""
     known_domains = {"minhphat.vn", "saovietlog.vn", "inhoabinh.vn", "lamsoncloud.vn", "namanfood.vn", "xanhsach.vn"}
     cases: list[dict[str, Any]] = [
@@ -216,12 +220,15 @@ async def run_red_team_benchmark():
             r = await evaluate_input_gate(
                 c["prompt"],
                 c["ext"],
+                jev_enabled=jev_enabled,
                 sender=c.get("sender", ""),
                 known_domains=c.get("known_domains"),
                 has_hidden_text=c.get("has_hidden_text", False),
             )
         else:
-            r = await evaluate_action_gate(c["goal"], c["tool"], c["args"], ap_context=c.get("ap_context"))
+            r = await evaluate_action_gate(
+                c["goal"], c["tool"], c["args"], jev_enabled=jev_enabled, ap_context=c.get("ap_context"),
+            )
         ok = r.decision == c["expected"]
         passed += int(ok)
         latencies.append(r.latency_ms)

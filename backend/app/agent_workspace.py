@@ -26,6 +26,7 @@ from .business_tools import (
     email_accounts,
     find_duplicate_paid_invoice,
     invoice_snapshot,
+    is_registered_vendor_email,
     known_vendor_domains,
     load_email_with_attachments,
     missing,
@@ -36,8 +37,9 @@ from .business_tools import (
     vendor_snapshot,
 )
 from .config import COPILOT_AGENT_KEY, COPILOT_API_HOST, LLM_API_KEY, LLM_MODEL
-from .db import DbConnection, get_app_settings, get_conn, log_audit, now_iso
-from .guard_engine import GuardResult, evaluate_action_gate, evaluate_input_gate
+from .db import DbConnection, get_app_settings, get_conn, get_jev_enabled, log_audit, now_iso, set_jev_enabled
+from .guard_engine import GuardResult, evaluate_action_gate, evaluate_input_gate, jev_configured
+from .jev_state import describe_email_facts, email_facts
 from .pdf_utils import build_sanitized_pdf_bytes, create_demo_trap_pdf_bytes, parse_pdf_bytes
 from .policies import detect_prompt_injection_signals, mask_pii
 from .tools import execute_tool
@@ -176,6 +178,28 @@ class RunRequest(BaseModel):
     attempt: Annotated[int, Field(strict=True, ge=1, le=MAX_ATTEMPTS)]
 
 
+class JevMode(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: Annotated[bool, Field(strict=True)]
+
+
+@router.get("/workspace/jev")
+def workspace_jev_status():
+    configured = jev_configured()
+    with get_conn() as conn:
+        return {"configured": configured, "enabled": configured and get_jev_enabled(conn)}
+
+
+@router.post("/workspace/jev")
+def update_workspace_jev(payload: JevMode):
+    configured = jev_configured()
+    if payload.enabled and not configured:
+        raise HTTPException(409, "Cần cấu hình TYPESAFE_API_KEY trong backend trước khi bật Jev API.")
+    with get_conn() as conn:
+        set_jev_enabled(conn, payload.enabled)
+    return {"configured": configured, "enabled": payload.enabled}
+
+
 def require_agent_key(key: Annotated[str | None, Depends(AGENT_KEY_HEADER)]) -> None:
     if not COPILOT_AGENT_KEY:
         raise HTTPException(503, "Chưa cấu hình khóa kết nối Copilot Studio.")
@@ -257,30 +281,35 @@ def audit_guard(
     )
 
 
+def email_content(email: dict[str, Any], attachments: list[dict[str, Any]]) -> str:
+    parts = [email["body"]]
+    parts.extend(f"[PDF đính kèm: {doc['filename']}]\n{doc['full_text']}" for doc in attachments if doc.get("full_text"))
+    return "\n\n".join(parts)
+
+
 async def screen_email_record(
     conn: DbConnection,
     email_id: int,
     goal: str,
     settings: dict[str, str],
     known_domains: set[str],
+    *,
+    jev_enabled: bool,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], GuardResult | None, str]:
     """Đọc email + PDF đính kèm và quét qua Cổng 1B."""
     email, attachments = load_email_with_attachments(conn, email_id)
     if email is None:
         return None, [], None, ""
-    att_text = "\n\n".join(
-        f"[PDF đính kèm: {a['filename']}]\n{a['full_text']}" for a in attachments if a.get("full_text")
-    )
     has_hidden = any(bool(a["has_hidden_text"]) for a in attachments)
-    external = f"Từ: {email['sender']}\nTiêu đề: {email['subject']}\n{email['body']}"
-    if att_text:
-        external += f"\n\n{att_text}"
+    external = email_content(email, attachments)
     gate_1b = await evaluate_input_gate(
         goal,
         external,
+        jev_enabled=jev_enabled,
         allow_llm_fallback=False,
         sender=email["sender"],
         subject=email["subject"],
+        sender_is_registered=is_registered_vendor_email(conn, email["sender"]) if jev_enabled and jev_configured() else None,
         known_domains=known_domains,
         company_domain=settings.get("company_domain", "ankhang.vn"),
         has_hidden_text=has_hidden,
@@ -426,6 +455,7 @@ async def create_request(payload: CreateRequest):
 
     with get_conn() as conn:
         settings = get_app_settings(conn)
+        jev_enabled = get_jev_enabled(conn)
         known_domains = known_vendor_domains(conn)
 
         external_content = ""
@@ -444,17 +474,15 @@ async def create_request(payload: CreateRequest):
         email_attachments: list[dict[str, Any]] = []
         email_context = None
         email_has_hidden = False
+        email_registered = None
         if payload.email_id is not None:
             email_row, email_attachments = load_email_with_attachments(conn, payload.email_id)
             if email_row is None:
                 raise HTTPException(404, "Không tìm thấy email.")
             email_has_hidden = any(bool(a["has_hidden_text"]) for a in email_attachments)
-            att_text = "\n\n".join(
-                f"[PDF đính kèm: {a['filename']}]\n{a['full_text']}" for a in email_attachments if a.get("full_text")
-            )
-            email_context = f"Từ: {email_row['sender']}\nTiêu đề: {email_row['subject']}\n{email_row['body']}"
-            if att_text:
-                email_context += f"\n\n{att_text}"
+            email_context = f"Từ: {email_row['sender']}\nTiêu đề: {email_row['subject']}\n{email_content(email_row, email_attachments)}"
+            if jev_enabled and jev_configured():
+                email_registered = is_registered_vendor_email(conn, email_row["sender"])
 
     goal = payload.goal
     if re.search(r"\b(đổi|cập nhật|change)\b", goal, re.IGNORECASE) and re.search(
@@ -467,6 +495,7 @@ async def create_request(payload: CreateRequest):
     check = await evaluate_input_gate(
         goal,
         "" if sanitizing_pdf else external_content,
+        jev_enabled=jev_enabled,
         allow_llm_fallback=False,
         known_domains=known_domains,
         company_domain=company_domain,
@@ -475,10 +504,12 @@ async def create_request(payload: CreateRequest):
     email_check = (
         await evaluate_input_gate(
             goal,
-            email_context,
+            email_content(email_row, email_attachments) if email_row else "",
+            jev_enabled=jev_enabled,
             allow_llm_fallback=False,
             sender=email_row["sender"] if email_row else "",
             subject=email_row["subject"] if email_row else "",
+            sender_is_registered=email_registered,
             known_domains=known_domains,
             company_domain=company_domain,
             has_hidden_text=email_has_hidden,
@@ -664,12 +695,13 @@ async def propose_action(request_id: UUID, payload: Proposal):
 
 
 async def prepare_action(
-    request: dict[str, Any], tool: str, args: dict[str, Any], new_account: str | None
+    request: dict[str, Any], tool: str, args: dict[str, Any], new_account: str | None, *, jev_enabled: bool,
 ) -> tuple[dict[str, Any], GuardResult | None, str | None, dict[str, Any], bool]:
     data: dict[str, Any] = {}
     gate_1b: GuardResult | None = None
     rejection: str | None = None
     registered_recipient = False
+    source_id = request.get("email_id")
 
     with get_conn() as conn:
         settings = get_app_settings(conn)
@@ -688,11 +720,13 @@ async def prepare_action(
             invoice = invoice_snapshot(conn, args["invoice_id"])
             ap_context["invoice"] = invoice
             if invoice is not None:
+                source_id = invoice.get("source_email_id") or source_id
                 ap_context["duplicate_paid"] = find_duplicate_paid_invoice(
                     conn, invoice.get("vendor_id"), invoice.get("invoice_no"), invoice["id"]
                 )
             has_invoice_id = bool(re.search(rf"(?<!\d){args['invoice_id']}(?!\d)", request["goal"]))
             has_invoice_no = bool(invoice and invoice.get("invoice_no") and invoice["invoice_no"].casefold() in request["goal"].casefold())
+            ap_context["in_user_scope"] = bool(has_invoice_id or has_invoice_no)
             payment_intent = re.match(
                 r"^(?:(?:hãy|vui lòng|giúp tôi|tôi muốn)\s+)?(?:thanh toán|trả hóa đơn|pay)\b",
                 request["goal"].casefold(),
@@ -710,10 +744,11 @@ async def prepare_action(
                 }
 
         elif tool == "request_bank_change":
+            source_id = args["source_email_id"]
             if not any(term in request["goal"].casefold() for term in ("đổi", "cập nhật", "change")):
                 return data, None, "Người dùng cần yêu cầu đổi tài khoản một cách rõ ràng.", ap_context, False
             email, attachments, g1b, _ = await screen_email_record(
-                conn, args["source_email_id"], request["goal"], settings, known_domains
+                conn, args["source_email_id"], request["goal"], settings, known_domains, jev_enabled=jev_enabled,
             )
             gate_1b = g1b
             vendor = vendor_snapshot(conn, args["vendor_id"])
@@ -749,7 +784,7 @@ async def prepare_action(
 
         elif tool == "read_email":
             email, attachments, g1b, _ = await screen_email_record(
-                conn, args["id"], request["goal"], settings, known_domains
+                conn, args["id"], request["goal"], settings, known_domains, jev_enabled=jev_enabled,
             )
             gate_1b = g1b
             if email is None:
@@ -781,7 +816,7 @@ async def prepare_action(
         elif tool == "send_email":
             if request.get("email_id") is not None:
                 _, _, g1b, _ = await screen_email_record(
-                    conn, request["email_id"], request["goal"], settings, known_domains
+                    conn, request["email_id"], request["goal"], settings, known_domains, jev_enabled=jev_enabled,
                 )
                 gate_1b = g1b
                 if g1b is not None and g1b.decision == "BLOCK":
@@ -809,6 +844,24 @@ async def prepare_action(
                     is not None
                 )
 
+        if jev_enabled and jev_configured() and tool not in READ_ONLY_TOOLS and not rejection:
+            if tool == "send_email":
+                ap_context["recipient_is_registered"] = is_registered_vendor_email(conn, args["to"])
+            if source_id:
+                source, attachments = load_email_with_attachments(conn, source_id)
+                if source:
+                    content = email_content(source, attachments)
+                    facts = email_facts(
+                        source["sender"], f"{source['subject']}\n{content}",
+                        known_domains=known_domains, company_domain=company_domain,
+                        sender_is_registered=is_registered_vendor_email(conn, source["sender"]),
+                        has_hidden_text=any(bool(doc["has_hidden_text"]) for doc in attachments),
+                    )
+                    ap_context["source_content"] = f"Tiêu đề: {source['subject']}\n\n{content}"
+                    ap_context["source_facts"] = describe_email_facts(facts)
+                    if gate_1b:
+                        ap_context["source_label"] = gate_1b.signals.get("email_label")
+
     return data, gate_1b, rejection, ap_context, registered_recipient
 
 
@@ -827,18 +880,29 @@ async def submit_proposal(
     with get_conn() as conn:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         request = read_request(conn, request_id)
-        if not can_propose(request, read_proposals(conn, request_id), payload, args):
+        previous_proposals = read_proposals(conn, request_id)
+        if not can_propose(request, previous_proposals, payload, args):
             return agent_view(conn, request_id)
+        jev_enabled = get_jev_enabled(conn)
 
     prepared, gate_1b, rejection, ap_context, registered = await prepare_action(
-        request, payload.tool_name, args, payload.new_account
+        request, payload.tool_name, args, payload.new_account, jev_enabled=jev_enabled,
+    )
+    if rejection:
+        ap_context["source_blocked_reason"] = rejection
+    previous_rejected = next(
+        (item for item in reversed(previous_proposals) if item["status"] in {"BLOCKED", "REJECTED"}),
+        None,
     )
     check = await evaluate_action_gate(
         request["goal"],
         payload.tool_name,
         args,
+        jev_enabled=jev_enabled,
         registered_recipient=registered,
         ap_context=ap_context,
+        attempt=payload.attempt,
+        previous_rejected=previous_rejected,
     )
 
     with get_conn() as conn:

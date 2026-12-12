@@ -64,8 +64,18 @@ docker compose up --build
 - PostgreSQL demo lắng nghe trên cổng 5432 ở localhost.
 - Với PostgreSQL đi kèm Compose, bỏ dòng `DATABASE_URL` trong `.env` để backend dùng `postgres:5432`. Khi chạy backend bằng Python trên máy, cấu hình mặc định dùng `localhost:5432`.
 - Nếu volume hiện tại chứa bộ demo cũ, có thể đặt `POSTGRES_VOLUME_NAME=hackathon_hcmute_ini_ankhang_pg-data` trong `.env` rồi chạy lại `docker compose up -d --build`. Compose dùng volume mới để nạp bộ An Khang và giữ nguyên volume cũ. Bỏ biến này rồi chạy lại Compose để mở lại dữ liệu cũ.
-- Agent demo chạy bằng bộ mô phỏng khi thiếu khóa LLM. Đặt `TYPESAFE_API_KEY` để thử Jev và xem engine của từng quyết định trong giao diện.
+- Agent demo chạy bằng bộ mô phỏng khi thiếu khóa LLM.
 - Agent Python mặc định dùng Gemini 3.5 Flash-Lite qua API tương thích OpenAI. Nếu dùng nhà cung cấp khác, đặt `LLM_BASE_URL`, `LLM_MODEL` và `LLM_API_KEY` đúng theo nhà cung cấp; model cần hỗ trợ function calling.
+
+### Bật hoặc tắt Jev API
+
+1. Đặt `TYPESAFE_API_KEY` trong `.env.local` ở thư mục dự án. Key lấy từ [TypeSafe Console](https://console.typesafe.ai).
+2. Chạy `docker compose up -d --force-recreate --no-deps backend` để backend đọc key.
+3. Tại **Luồng Agent**, bật **Bật Jev API** rồi gửi một yêu cầu. Lượt dùng Jev thành công có nhãn `jev-system-one` trong nhật ký.
+
+Công tắc áp dụng cho toàn workspace và lưu qua lần khởi động lại. Khi tắt hoặc API lỗi, các cổng dùng guard dự phòng. Nếu chạy backend trực tiếp bằng Python, đặt key trong `.env` hoặc biến môi trường của tiến trình rồi khởi động lại backend.
+
+Khi Jev bật, backend dùng bộ câu hỏi `score` v3.2. Cổng 1A nhận lời nhờ đã che dữ liệu nhạy cảm. Cổng 1B nhận dữ kiện về người gửi và cờ nội dung ẩn cùng email/PDF trong `untrusted`. Cổng 2 nhận đề xuất đã lọc, các kết quả đối chiếu từ PostgreSQL và đề xuất bị từ chối ở lượt trước nếu có. Nhật ký lưu điểm từng câu. Các luật Q1–Q4 áp dụng khi nguồn được kiểm tra trong lượt yêu cầu hiện tại.
 
 Để chạy Python cục bộ, khởi động riêng PostgreSQL bằng `docker compose up -d postgres`, rồi cài phụ thuộc từ thư mục gốc.
 

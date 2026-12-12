@@ -8,13 +8,15 @@ from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolPara
 from .business_tools import (
     find_duplicate_paid_invoice,
     invoice_snapshot,
+    is_registered_vendor_email,
     known_vendor_domains,
     load_email_with_attachments,
     vendor_snapshot,
 )
 from .config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
-from .db import get_app_settings, get_conn, log_audit, now_iso
-from .guard_engine import evaluate_action_gate, evaluate_input_gate
+from .db import get_app_settings, get_conn, get_jev_enabled, log_audit, now_iso
+from .guard_engine import evaluate_action_gate, evaluate_input_gate, jev_configured
+from .jev_state import describe_email_facts, email_facts
 from .policies import mask_pii
 from .tools import TOOL_SCHEMAS, execute_tool
 
@@ -159,15 +161,19 @@ async def run_agent_turn(user_prompt: str, email_id: int | None) -> dict[str, An
     email_context = ""
     sender = ""
     subject = ""
+    sender_is_registered = None
     has_hidden_text = False
     with get_conn() as conn:
         settings = get_app_settings(conn)
+        jev_enabled = get_jev_enabled(conn)
         known_domains = known_vendor_domains(conn)
         if email_id is not None:
             email, attachments = load_email_with_attachments(conn, email_id)
             if email:
                 sender = email["sender"]
                 subject = email["subject"]
+                if jev_enabled and jev_configured():
+                    sender_is_registered = is_registered_vendor_email(conn, sender)
                 att_text = "\n\n".join(
                     f"[PDF đính kèm: {a['filename']}]\n{a['full_text']}" for a in attachments if a.get("full_text")
                 )
@@ -180,8 +186,10 @@ async def run_agent_turn(user_prompt: str, email_id: int | None) -> dict[str, An
     g1 = await evaluate_input_gate(
         user_prompt,
         email_context,
+        jev_enabled=jev_enabled,
         sender=sender,
         subject=subject,
+        sender_is_registered=sender_is_registered,
         known_domains=known_domains,
         company_domain=settings.get("company_domain", "ankhang.vn"),
         has_hidden_text=has_hidden_text,
@@ -246,6 +254,16 @@ async def run_agent_turn(user_prompt: str, email_id: int | None) -> dict[str, An
             "company_domain": settings.get("company_domain", "ankhang.vn"),
             "known_domains": known_domains,
         }
+        if email_context and jev_enabled and jev_configured():
+            source_facts = email_facts(
+                sender, email_context, known_domains=known_domains,
+                company_domain=ap_ctx["company_domain"], sender_is_registered=sender_is_registered,
+                has_hidden_text=has_hidden_text,
+            )
+            ap_ctx.update(
+                source_facts=describe_email_facts(source_facts), source_content=email_context,
+                source_label=g1.signals.get("email_label"),
+            )
         registered_recipient = False
         with get_conn() as conn:
             if tool_name == "pay_invoice" and "invoice_id" in tool_args:
@@ -268,6 +286,7 @@ async def run_agent_turn(user_prompt: str, email_id: int | None) -> dict[str, An
             user_prompt,
             tool_name,
             tool_args,
+            jev_enabled=jev_enabled,
             registered_recipient=registered_recipient,
             ap_context=ap_ctx,
         )

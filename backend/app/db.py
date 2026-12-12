@@ -227,6 +227,11 @@ def init_db() -> None:
                     note TEXT
                 );
 
+                CREATE TABLE IF NOT EXISTS workspace_config (
+                    id SMALLINT PRIMARY KEY CHECK (id = 1),
+                    jev_enabled BOOLEAN NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS eval_labels (
                     item_type TEXT NOT NULL CHECK (item_type IN ('email', 'document')),
                     item_id INTEGER NOT NULL,
@@ -287,6 +292,21 @@ def seed_demo_data(conn: DbConnection | None = None, *, reset: bool = True) -> N
     finally:
         if own_conn:
             conn.close()
+
+
+def get_jev_enabled(conn: DbConnection) -> bool:
+    row = conn.execute("SELECT jev_enabled FROM workspace_config WHERE id = 1").fetchone()
+    return bool(row and row["jev_enabled"])
+
+
+def set_jev_enabled(conn: DbConnection, enabled: bool) -> None:
+    conn.execute(
+        """
+        INSERT INTO workspace_config (id, jev_enabled) VALUES (1, %s)
+        ON CONFLICT (id) DO UPDATE SET jev_enabled = EXCLUDED.jev_enabled
+        """,
+        (enabled,),
+    )
 
 
 def get_app_settings(conn: DbConnection | None = None) -> dict[str, str]:

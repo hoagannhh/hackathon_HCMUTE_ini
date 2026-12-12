@@ -1,5 +1,7 @@
 from typing import Any
 
+from openai.types.chat import ChatCompletionToolParam
+
 from .business_tools import (
     BUSINESS_SCHEMAS,
     READ_TOOLS,
@@ -12,7 +14,7 @@ from .business_tools import (
 from .db import DbConnection, get_conn, now_iso
 from .policies import mask_pii
 
-EXTRA_SCHEMAS = [
+EXTRA_SCHEMAS: list[ChatCompletionToolParam] = [
     {
         "type": "function",
         "function": {

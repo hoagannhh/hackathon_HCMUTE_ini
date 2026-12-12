@@ -298,14 +298,28 @@ def render_flow_run(request, *, title):
     show_tool_history(request, key_prefix=f"flow_{request['request_id']}")
 
 
+def update_jev_mode():
+    api("/workspace/jev", {"enabled": st.session_state["jev_api_enabled"]}, post=True)
+
+
 def agent_flow_page():
     st.title("Luồng Agent")
-    health = api("/health")
-    if health is not None:
-        if health["jev_configured"]:
-            st.badge("Jev API đã cấu hình", color="blue")
-        else:
+    jev = api("/workspace/jev")
+    if jev is not None:
+        st.session_state["jev_api_enabled"] = jev["enabled"]
+        st.toggle(
+            "Bật Jev API", key="jev_api_enabled", on_change=update_jev_mode,
+            disabled=not jev["configured"],
+            help="Áp dụng cho toàn workspace. Khi tắt, các cổng dùng guard dự phòng.",
+        )
+        if not jev["configured"]:
             st.badge("Jev API chưa cấu hình · Guard dự phòng", color="orange")
+            st.caption("Thêm `TYPESAFE_API_KEY` vào `.env.local` và nạp lại cấu hình backend để mở công tắc.")
+        elif jev["enabled"]:
+            st.badge("Jev API đang bật", color="blue")
+            st.caption("Xem bộ kiểm tra thực tế ở nhật ký từng lượt.")
+        else:
+            st.badge("Jev API đang tắt · Guard dự phòng", color="orange")
     st.mermaid_chart(
         """
         flowchart LR

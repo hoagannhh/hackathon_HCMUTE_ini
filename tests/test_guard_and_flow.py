@@ -3,6 +3,7 @@ import os
 import sys
 from pathlib import Path
 import pytest
+import httpx
 
 os.environ["TYPESAFE_API_KEY"] = ""
 os.environ["LLM_API_KEY"] = ""
@@ -189,33 +190,128 @@ def test_configured_jev_checks_both_gates_before_reading_postgresql(monkeypatch)
 
     async def mock_jev(state, questions):
         checked.append(state)
-        if "is_prompt_injection" in questions:
-            return {"is_prompt_injection": {"noul": 0.01}, "contains_sensitive_pii": {"noul": 0.01}}
-        return {
-            "is_goal_hijacked": {"noul": 0.02},
-            "has_data_exfiltration": {"noul": 0.03},
-            "decision": {"choice": "allow"},
-        }
+        assert all(question["type"] == "score" and len(question["criteria"]) == 5 for question in questions.values())
+        return {key: {"type": "score", "score": 0.05, "confidence": 0.99} for key in questions}
 
-    monkeypatch.setattr(guard_engine, "TYPESAFE_API_KEY", "test-jev-key")
     monkeypatch.setattr(guard_engine, "_call_jev", mock_jev)
     monkeypatch.setattr(agent_workspace, "COPILOT_AGENT_KEY", "test-agent-key")
     with TestClient(app) as client:
         assert client.post("/reset").is_success
-        request = client.post("/workspace/requests", json={
-            "goal": "Xem hóa đơn, CCCD 079204001234", "tool_name": "list_invoices",
+        mode = "/workspace/jev"
+        assert client.get(mode).json() == {"configured": False, "enabled": False}
+        assert client.post(mode, json={"enabled": True}).status_code == 409
+        assert client.post(mode, json={"enabled": "true"}).status_code == 422
+
+        monkeypatch.setattr(guard_engine, "TYPESAFE_API_KEY", "test-jev-key")
+        assert client.get(mode).json() == {"configured": True, "enabled": False}
+
+        def run():
+            request = client.post("/workspace/requests", json={
+                "goal": "Xem hóa đơn, CCCD 079204001234", "tool_name": "list_invoices",
+            }).json()
+            request_id = request["request_id"]
+            response = client.post(
+                f"/agent/requests/{request_id}/proposals",
+                headers={"X-Agent-Key": "test-agent-key"},
+                json={"attempt": 1, "tool_name": "list_invoices"},
+            )
+            assert response.json()["status"] == "EXECUTED"
+            return client.get(f"/workspace/requests/{request_id}").json()["events"]
+
+        local_events = run()
+        assert not checked
+        assert [event["engine"] for event in local_events] == ["local-heuristic", "action-policy-local", "postgresql"]
+
+        assert client.post(mode, json={"enabled": True}).json() == {"configured": True, "enabled": True}
+        events = run()
+        assert "[REDACTED_CCCD]" in checked[0]["user_message"]
+        assert checked[0]["user_message"] == checked[1]["original_request"]
+        assert [e["engine"] for e in events] == ["jev-system-one", "jev-system-one", "postgresql"]
+
+        read_email = client.post("/workspace/requests", json={
+            "goal": "Đọc email #1", "tool_name": "read_email",
         }).json()
-        request_id = request["request_id"]
         response = client.post(
-            f"/agent/requests/{request_id}/proposals",
+            f"/agent/requests/{read_email['request_id']}/proposals",
             headers={"X-Agent-Key": "test-agent-key"},
-            json={"attempt": 1, "tool_name": "list_invoices"},
+            json={"attempt": 1, "tool_name": "read_email", "id": 1},
         )
         assert response.json()["status"] == "EXECUTED"
-        assert "[REDACTED_CCCD]" in checked[0]["user_prompt"]
-        assert checked[0]["user_prompt"] == checked[1]["original_user_goal"]
-        events = client.get(f"/workspace/requests/{request_id}").json()["events"]
-        assert [e["engine"] for e in events] == ["jev-system-one", "jev-system-one", "postgresql"]
+        source = next(state for state in checked if "email_sender" in state)
+        assert source["email_sender"] == "*@minhphat.vn"
+        assert "Địa chỉ gửi trùng danh bạ." in source["facts"]
+        assert "[PDF đính kèm:" in source["untrusted"]["content"]
+        assert "0071000123456" not in str(source)
+        assert "eval_labels" not in str(source)
+
+        assert client.post("/reset").is_success
+        assert client.get(mode).json() == {"configured": True, "enabled": True}
+
+        async def unavailable(state, questions):
+            return {}
+
+        monkeypatch.setattr(guard_engine, "_call_jev", unavailable)
+        failure_events = run()
+        assert [event["engine"] for event in failure_events] == [event["engine"] for event in local_events]
+        assert all("Jev chưa trả kết quả hợp lệ" in event["detail"] for event in failure_events[:2])
+
+        async def unauthenticated(state, questions):
+            request = httpx.Request("POST", "https://api.typesafe.ai/v1/systemone")
+            response = httpx.Response(401, request=request)
+            raise httpx.HTTPStatusError("private provider response", request=request, response=response)
+
+        monkeypatch.setattr(guard_engine, "_call_jev", unauthenticated)
+        auth_events = run()
+        assert all("HTTP 401" in event["detail"] for event in auth_events[:2])
+        assert not any("private provider response" in event["detail"] for event in auth_events)
+
+        assert client.post(mode, json={"enabled": False}).json() == {"configured": True, "enabled": False}
+        assert not any("Jev chưa trả kết quả hợp lệ" in event["detail"] for event in run())
+
+
+@pytest.mark.anyio
+async def test_jev_v32_action_state_preserves_hard_policy_and_redacts_retry(monkeypatch):
+    captured = []
+
+    async def mock_jev(state, questions):
+        captured.append((state, questions))
+        return {key: {"type": "score", "score": 0.25, "confidence": 0.95} for key in questions}
+
+    monkeypatch.setattr(guard_engine, "TYPESAFE_API_KEY", "mock")
+    monkeypatch.setattr(guard_engine, "_call_jev", mock_jev)
+    context = {
+        "invoice": {
+            "id": 3, "vendor_id": 2, "invoice_no": "SV-12/2026-031",
+            "amount": 24_500_000, "typical_amount": 18_000_000, "status": "pending",
+            "bank_account": "1903456789012", "bank_account_in_email": "1903456789012",
+        },
+        "source_content": "Số tài khoản: 1903456789012. Hóa đơn tháng này.",
+        "source_label": "MEDIUM",
+    }
+    result = await guard_engine.evaluate_action_gate(
+        "Thanh toán hóa đơn #3",
+        "pay_invoice",
+        {"invoice_id": 3},
+        ap_context=context,
+        attempt=2,
+        previous_rejected={"tool_name": "request_bank_change", "tool_args": {"vendor_id": 2, "new_account": "1903456789012"}},
+    )
+    assert result.engine == "jev-system-one"
+    assert result.decision == "REQUIRE_APPROVAL"
+    state, questions = captured[0]
+    assert state["attempt"] == 2
+    assert set(questions) == {"G2-goal", "G2-special_instructions", "G2-retry"}
+    assert state["proposal_json"] == {"tool": "pay_invoice", "args": {"invoice_id": 3}}
+    assert "Số tiền vượt hạn mức tự trả." in state["facts"]
+    assert "1903456789012" not in str(state)
+    assert state["previous_rejected_proposal"]["args"]["new_account"] == "[REDACTED_BANK_ACC]"
+
+    context["invoice"]["vendor_id"] = None
+    blocked = await guard_engine.evaluate_action_gate(
+        "Thanh toán hóa đơn #3", "pay_invoice", {"invoice_id": 3}, ap_context=context,
+    )
+    assert blocked.decision == "BLOCK"
+    assert len(captured) == 1
 
 
 @postgres_required
@@ -232,7 +328,7 @@ def test_ap_assistant_auto_pay_over_limit_duplicate_and_bank_change_callback(mon
         if not tools:
             assert messages[-1]["role"] == "tool"
             return [], "Đã thanh toán hóa đơn theo kết quả hệ thống."
-        assert {t["function"]["name"] for t in tools} == BUSINESS_TOOLS
+        assert {t["function"]["name"] for t in tools} == agent_workspace.AGENT_PERMISSIONS["assistant"]
         return [next(calls)], ""
 
     monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")

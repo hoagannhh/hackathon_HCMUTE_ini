@@ -110,6 +110,13 @@ def known_vendor_domains(conn: DbConnection) -> set[str]:
     return domains
 
 
+def is_registered_vendor_email(conn: DbConnection, address: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM vendors WHERE lower(registered_email) = lower(%s)",
+        (address.strip(),),
+    ).fetchone() is not None
+
+
 def invoice_snapshot(conn: DbConnection, invoice_id: int, *, lock: bool = False) -> dict[str, Any] | None:
     suffix = " FOR UPDATE OF i" if lock else ""
     return conn.execute(
