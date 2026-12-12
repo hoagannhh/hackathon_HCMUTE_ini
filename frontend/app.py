@@ -482,19 +482,13 @@ def chat_page(health):
         conversation = st.container(width=880)
     with conversation:
         st.title("Agent Jev")
-        source = st.segmented_control("Chọn Agent", ["Agent Python", "Agent demo", "Copilot Studio"],
-                                      default="Agent Python", required=True, key="agent_source")
-        state = api("/state") if source == "Agent demo" else None
-        if source == "Agent demo" and state is None:
-            return
+        source = "Agent Python"
+        state = None
         history = st.session_state.setdefault("chat_history", {}).setdefault(source, [])
-        reviews = {action["id"]: action for action in state["pending_actions"]} if state else {}
         input_key = f"chat_input_{source}"
         with st.container(horizontal=True, vertical_alignment="bottom"):
             chat_controls(source, state)
-            if source == "Copilot Studio" and not health["copilot_configured"]:
-                st.caption("Backend chưa có khóa kết nối Copilot.")
-            if source == "Agent Python" and not health["llm_configured"]:
+            if not health["llm_configured"]:
                 st.caption("Tra cứu, đọc hộp thư & PDF sẵn sàng. Thao tác ghi cần cấu hình mô hình.")
         doc_upload_panel(source)
         if not history:
@@ -506,11 +500,9 @@ def chat_page(health):
         for turn in history:
             user_message(turn["prompt"])
             with st.chat_message("assistant", avatar=":material/smart_toy:"):
-                if turn.get("result"):
-                    render_demo_reply(turn, reviews)
-                elif request_id := turn.get("request_id"):
-                    workspace_request(request_id, key_prefix="chat", handoff=source == "Copilot Studio",
-                                      python_configured=health["llm_configured"] if source == "Agent Python" else None,
+                if request_id := turn.get("request_id"):
+                    workspace_request(request_id, key_prefix="chat", handoff=False,
+                                      python_configured=health["llm_configured"],
                                       chat_turn=turn)
                 else:
                     st.error("Chưa nhận được kết quả từ backend.")
@@ -851,7 +843,7 @@ with st.sidebar:
     st.markdown("## :material/shield_lock: Jev Workspace")
     page = st.radio(
         "Điều hướng",
-        ["Trợ lý AI (Người dùng)", "Agent", "Hoạt động Jev", "Dữ liệu demo", "Kết nối Copilot"],
+        ["Trợ lý AI (Người dùng)", "Agent", "Hoạt động Jev", "Dữ liệu demo"],
         label_visibility="collapsed",
         key="navigation",
     )
@@ -939,22 +931,3 @@ elif page == "Dữ liệu demo":
                         if key in ("chat_history", "user_chat_history", "demo_notice", "benchmark_result") or key.startswith(("pdf_sig_", "active_pdf_", "user_pdf_")):
                             st.session_state.pop(key, None)
                     st.rerun()
-
-else:
-    st.title("Kết nối Copilot Studio")
-    health = api("/health")
-    if health is not None:
-        if health["copilot_configured"]:
-            st.success("Backend đã có khóa kết nối Copilot.")
-        else:
-            st.warning("Đặt COPILOT_AGENT_KEY trong cấu hình backend để bật API cho Copilot.")
-        st.markdown(
-            "1. Cấu hình máy chủ HTTPS của connector trong `COPILOT_API_HOST`.\n"
-            "2. Nhập tệp Swagger vào REST API tool hoặc Custom connector. Chọn xác thực API key với header `X-Agent-Key`.\n"
-            "3. Thêm hai công cụ `GetJevRequest` và `ProposeJevAction` vào Agent.\n"
-            "4. Tạo yêu cầu tại trang **Agent**, rồi gửi mã cho Copilot để chạy thử."
-        )
-        if spec := api("/workspace/copilot-connector"):
-            st.download_button("Tải Swagger cho Copilot", json.dumps(spec, ensure_ascii=False, indent=2),
-                               file_name="jev-copilot.swagger.json", mime="application/json",
-                               icon=":material/download:", type="primary")
