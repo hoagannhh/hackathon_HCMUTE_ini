@@ -3,6 +3,20 @@
 <p align="center"><strong>AI DEFENSE &amp; ANTI-SCAM</strong><br>
 Ứng dụng AI để bảo vệ hệ thống và con người trong thế giới số</p>
 
+## 👥 Thành viên
+
+| Họ và tên |
+| --- |
+| Đỗ Duy Quý |
+| Nguyễn Hoàng Anh |
+| Dương Tùng Thiện |
+| Võ Thành Tài |
+
+<p align="center">
+  <img src="docs/images/hack4thon-2026-first-prize.png" alt="Cúp Giải Nhất HACK4THON 2026" width="680"><br>
+  <strong>Giải Nhất · HACK4THON 2026</strong>
+</p>
+
 <p align="center">
   <a href="#-hai-cổng-bảo-vệ">Hai cổng bảo vệ</a> ·
   <a href="#-vòng-đời-đề-xuất">Vòng đời đề xuất</a> ·
