@@ -70,7 +70,7 @@ function deriveStages(request, isRunning, guarding) {
     },
     {
       id: 'agent',
-      title: 'AI Agent · Đề xuất',
+      title: 'Nhóm Agent · Đề xuất',
       subtitle: request?.proposals?.length
         ? `Lượt đề xuất #${request.proposals.length}`
         : 'Suy luận & gọi công cụ',

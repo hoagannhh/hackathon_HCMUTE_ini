@@ -15,14 +15,16 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from .agent import plan_tool_calls
+from .agent_team import (
+    COORDINATOR_SYSTEM, SPECIALIST_LABEL, SPECIALIST_TOOLS, TOOL_OWNER,
+    Specialist, delegated_specialist, delegation_tools, restrict_tools, specialist_system,
+)
 from .analytics import (
     ANALYTICS_PROPERTIES, ANALYTICS_TOOLS, ChartType, Grouping, ISODate, Metric, Operand, Operation, Source, parse_analytics_args,
 )
 from .business_tools import (
     BUSINESS_SCHEMAS,
     BUSINESS_TOOLS,
-    FINANCE_READ_TOOLS,
-    MAIL_READ_TOOLS,
     PARAMETERS,
     READ_TOOLS,
     account_tail,
@@ -73,13 +75,10 @@ Tool = Literal[
     "export_ap_summary",
 ]
 AGENT_PERMISSIONS: dict[AgentRole, set[str]] = {
-    "finance": set(FINANCE_READ_TOOLS) | {"pay_invoice", "request_bank_change", "hold_invoice", "export_ap_summary"},
-    "mail": set(MAIL_READ_TOOLS) | {"send_email"},
-    "doc": {"summarize_pdf", "sanitize_pdf"},
-    "assistant": set(BUSINESS_TOOLS) | {"hold_invoice", "export_ap_summary", "summarize_pdf", "sanitize_pdf"},
-}
-TOOL_DEFAULT_AGENT: dict[str, AgentRole] = {
-    tool: role for role in ("finance", "mail", "doc") for tool in AGENT_PERMISSIONS[role]
+    "finance": SPECIALIST_TOOLS["finance"],
+    "mail": SPECIALIST_TOOLS["mail"],
+    "doc": SPECIALIST_TOOLS["doc"],
+    "assistant": set(TOOL_OWNER),
 }
 READ_ONLY_TOOLS = READ_TOOLS | {"summarize_pdf", "sanitize_pdf", "export_ap_summary"}
 DOC_SCHEMA = schema(
@@ -137,7 +136,7 @@ class CreateRequest(BaseModel):
     email_id: Annotated[int, Field(strict=True, gt=0)] | None = None
 
     def resolved_role(self) -> AgentRole:
-        role = self.agent_role or (TOOL_DEFAULT_AGENT[self.tool_name] if self.tool_name else "assistant")
+        role = self.agent_role or (TOOL_OWNER[self.tool_name] if self.tool_name else "assistant")
         if self.tool_name is None and role != "assistant":
             raise HTTPException(422, "Chọn công cụ cho Agent chuyên trách.")
         if self.tool_name is not None and self.tool_name not in AGENT_PERMISSIONS[role]:
@@ -589,7 +588,7 @@ async def demo_payment_email(
             calls, _ = await asyncio.wait_for(
                 plan_tool_calls(
                     [
-                        {"role": "system", "content": WORKSPACE_AGENT_SYSTEM},
+                        {"role": "system", "content": specialist_system(WORKSPACE_AGENT_SYSTEM, "finance")},
                         {"role": "user", "content": context_json},
                     ],
                     schemas,
@@ -789,6 +788,7 @@ def request_details(request_id: UUID):
     for proposal in proposals:
         private = proposal.pop("review_data") or {}
         proposal["preview"] = private.get("preview")
+        proposal["agent"] = TOOL_OWNER.get(proposal["tool_name"])
     return {
         **request, "status": effective_status(request), "proposals": proposals, "events": events,
         "tool_history": public_tool_history(request["tool_history"]),
@@ -808,6 +808,8 @@ def can_propose(request: dict[str, Any], proposals: list[dict[str, Any]], payloa
         payload.tool_name not in AGENT_PERMISSIONS.get(role, set())
     ):
         raise HTTPException(422, "Công cụ này nằm ngoài quyền đã cấp cho yêu cầu.")
+    if payload.tool_name in SPECIALIST_TOOLS["doc"] and args["document_id"] != request["document_id"]:
+        raise HTTPException(422, "Chọn đúng PDF đã đính kèm với yêu cầu.")
     for prior in proposals:
         same = prior["tool_name"] == payload.tool_name and prior["tool_args"] == args
         if prior["attempt"] == payload.attempt:
@@ -915,6 +917,7 @@ def record_tool_step(
         "UPDATE agent_requests SET tool_history = tool_history || %s WHERE id = %s",
         (Jsonb([{
             "call_id": model_call["id"], "tool": tool_name,
+            "agent": TOOL_OWNER.get(tool_name),
             "args": model_safe_value(args, filter_injection=filter_injection), "result": safe_result, "model_call": model_call,
         }]), request_id),
     )
@@ -1103,6 +1106,7 @@ async def submit_proposal(
     planner: str | None = None,
     planning_ms: float = 0,
     model_call: dict[str, Any] | None = None,
+    delegated: bool = False,
 ):
     args = payload.tool_args()
     if payload.tool_name == "request_bank_change":
@@ -1155,8 +1159,13 @@ async def submit_proposal(
             outcome = "EXECUTED"
 
         if planner:
-            role_labels = {"finance": "Finance Agent", "mail": "Mail Agent", "doc": "Doc Agent"}
-            role_label = role_labels.get(request["agent_role"], "Assistant Agent")
+            role_label = SPECIALIST_LABEL[TOOL_OWNER[payload.tool_name]]
+            if delegated:
+                log_audit(
+                    "AGENT_ROUTER", "DELEGATED", 0, planner, 0,
+                    f"Agent Điều phối đã giao bước xử lý cho {role_label}.",
+                    conn=conn, request_id=request_id, attempt=payload.attempt,
+                )
             log_audit(
                 "AGENT",
                 "PROPOSED",
@@ -1368,6 +1377,18 @@ def tool_messages(history: list[dict[str, Any]]) -> list[ChatCompletionMessagePa
     return messages
 
 
+def team_results(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "agent": step.get("agent") or TOOL_OWNER.get(step["tool"]),
+            "tool": step["tool"],
+            "args": step["args"],
+            "result_excerpt": json.dumps(step["result"], ensure_ascii=False)[:6000],
+        }
+        for step in history
+    ]
+
+
 @router.post("/workspace/requests/{request_id}/run")
 async def run_workspace_agent(request_id: UUID, payload: RunRequest):
     with get_conn() as lock_conn:
@@ -1415,23 +1436,21 @@ async def run_agent_steps(request_id: UUID, attempt: int) -> dict[str, Any]:
             request_id, proposal, planner="python-read-only", planning_ms=(perf_counter() - started) * 1000,
         )
 
-    context = json.dumps({
+    context = {
         "original_goal": request["goal"],
         "recent_conversation": recent_conversation,
         "email_id": request["email_id"],
         "email_context": request.get("email_context"),
         "document_id": request["document_id"],
         "review_feedback": request["feedback"] if attempt > 1 else None,
-    }, ensure_ascii=False)
-    allowed = {fixed_tool} if fixed_tool else AGENT_PERMISSIONS[request["agent_role"]]
-    schemas = [
-        tool for tool in [*BUSINESS_SCHEMAS, *EXTRA_WORKSPACE_SCHEMAS]
-        if tool["type"] == "function" and tool["function"]["name"] in allowed
-    ]
-    messages: list[ChatCompletionMessageParam] = [
-        {"role": "system", "content": WORKSPACE_AGENT_SYSTEM},
-        {"role": "user", "content": context},
-    ]
+    }
+    allowed = {fixed_tool} if fixed_tool else set(AGENT_PERMISSIONS[request["agent_role"]])
+    if request["document_id"] is None:
+        allowed -= SPECIALIST_TOOLS["doc"]
+    schemas = restrict_tools([*BUSINESS_SCHEMAS, *EXTRA_WORKSPACE_SCHEMAS], allowed)
+    assigned = TOOL_OWNER[fixed_tool] if fixed_tool else None
+    coordinator_tools = delegation_tools(allowed)
+    deadline = started + RUN_SECONDS
     fallback = "Đã xử lý các bước bên dưới. Xem kết quả từng bước để biết phần đã hoàn tất."
     while True:
         step_started = perf_counter()
@@ -1439,11 +1458,53 @@ async def run_agent_steps(request_id: UUID, attempt: int) -> dict[str, Any]:
         final_turn = (
             len(history) >= MAX_TOOL_STEPS or bool(fixed_tool and history) or request["status"] == "EXECUTED"
         )
-        remaining = RUN_SECONDS - (step_started - started)
         try:
+            role: Specialist | None = assigned
+            reply = ""
+            if assigned is None:
+                # The coordinator chooses a domain without receiving unprocessed attachments.
+                router_context = {key: value for key, value in context.items() if key != "email_context"}
+                router_context["tool_results"] = team_results(history)
+                routes, reply = await asyncio.wait_for(
+                    plan_tool_calls(
+                        [
+                            {"role": "system", "content": COORDINATOR_SYSTEM},
+                            {"role": "user", "content": json.dumps(router_context, ensure_ascii=False)},
+                        ],
+                        [] if final_turn else coordinator_tools,
+                    ),
+                    timeout=deadline - perf_counter(),
+                )
+                if routes and not final_turn:
+                    try:
+                        role = delegated_specialist(routes, allowed)
+                    except ValueError as exc:
+                        raise HTTPException(422, str(exc)) from exc
+
+            if role is None:
+                if len(history) >= MAX_TOOL_STEPS:
+                    reply = ((reply or fallback) + f" Đã đạt giới hạn {MAX_TOOL_STEPS} bước công cụ.")[:4000]
+                return finish_answer(
+                    request_id, attempt, reply or (fallback if history else "Bạn cần mình tra cứu thông tin gì?"),
+                    (perf_counter() - started) * 1000,
+                )
+
+            local_history = [step for step in history if TOOL_OWNER.get(step["tool"]) == role]
+            shared_history = [step for step in history if TOOL_OWNER.get(step["tool"]) != role]
+            specialist_context = {**context, "team_results": team_results(shared_history)}
+            if role != "mail" and not ({"pay_invoice", "request_bank_change"} & allowed & SPECIALIST_TOOLS[role]):
+                specialist_context.pop("email_context", None)
+            messages: list[ChatCompletionMessageParam] = [
+                {"role": "system", "content": specialist_system(WORKSPACE_AGENT_SYSTEM, role)},
+                {"role": "user", "content": json.dumps(specialist_context, ensure_ascii=False)},
+            ]
+            specialist_allowed = allowed & SPECIALIST_TOOLS[role]
             calls, reply = await asyncio.wait_for(
-                plan_tool_calls(messages + tool_messages(history), [] if final_turn else schemas),
-                timeout=remaining,
+                plan_tool_calls(
+                    messages + tool_messages(local_history),
+                    [] if final_turn else restrict_tools(schemas, specialist_allowed),
+                ),
+                timeout=deadline - perf_counter(),
             )
         except (OpenAIError, TimeoutError) as exc:
             status = exc.status_code if isinstance(exc, APIStatusError) else type(exc).__name__
@@ -1459,9 +1520,7 @@ async def run_agent_steps(request_id: UUID, attempt: int) -> dict[str, Any]:
                 request_id, attempt, reply or (fallback if history else "Bạn cần mình tra cứu thông tin gì?"),
                 (perf_counter() - started) * 1000,
             )
-        if len(calls) != 1 or calls[0]["name"] not in allowed or not isinstance(calls[0]["args"], dict):
-            if history:
-                return finish_answer(request_id, attempt, fallback, (perf_counter() - started) * 1000)
+        if len(calls) != 1 or calls[0]["name"] not in specialist_allowed or not isinstance(calls[0]["args"], dict):
             raise HTTPException(422, "Agent cần gửi một lệnh gọi hợp lệ trong quyền đã cấp.")
 
         call = calls[0]
@@ -1502,7 +1561,7 @@ async def run_agent_steps(request_id: UUID, attempt: int) -> dict[str, Any]:
             model_call["extra_content"] = {"google": {"thought_signature": signature}}
         request = await submit_proposal(
             request_id, proposal, planner=LLM_MODEL, planning_ms=(perf_counter() - step_started) * 1000,
-            model_call=model_call,
+            model_call=model_call, delegated=assigned is None,
         )
         if request["status"] not in {"AWAITING_AGENT", "REVISION_REQUIRED", "EXECUTED"} or (
             request["next_attempt"] is not None and request["next_attempt"] != attempt

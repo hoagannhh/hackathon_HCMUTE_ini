@@ -108,7 +108,12 @@ function mailLookup(prompt, attachedEmailId, messages) {
   const write = /(?:^|\s)(?:trả lời|phản hồi|gửi (?:thư|e-?mail|cho|tới)|chuyển tiếp|thanh toán|treo hóa đơn|đổi tài khoản)(?:\s|$)/
   if ((!ids.length && !reference.test(query)) || !read.test(query) || write.test(query)) return null
   if (ids.length > 1) return null
-  return { id: ids.length ? Number(ids[0][1]) : Number(attachedEmailId) || mailFromConversation(messages), resolved: !ids.length }
+  const multipleSteps = /(?:^|\s)(?:và|rồi|sau đó|đồng thời)\s+(?:đọc|kiểm tra|xem|đối chiếu|tóm tắt|tìm|tính|vẽ|liệt kê|lọc|thống kê|so sánh)(?:\s|$)/.test(query)
+  return {
+    id: ids.length ? Number(ids[0][1]) : Number(attachedEmailId) || mailFromConversation(messages),
+    resolved: !ids.length,
+    multipleSteps,
+  }
 }
 
 const CALC_OPS = {
@@ -545,7 +550,7 @@ export default function AssistantChatPage({
         const lookup = mailLookup(prompt, emailId, messages)
         if (lookup?.id) {
           emailId = lookup.id
-          toolToUse = 'read_email'
+          if (roleToUse !== 'assistant' || !lookup.multipleSteps) toolToUse = 'read_email'
           if (lookup.resolved) goal = `${prompt} (email #${emailId})`
         } else if (lookup) {
           localReply = 'Bạn muốn nói đến email nào? Hãy nhập mã email hoặc chọn email đính kèm.'

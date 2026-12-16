@@ -460,9 +460,13 @@ def test_ap_assistant_auto_pay_over_limit_duplicate_and_bank_change_callback(mon
 
     async def plan(messages, tools):
         if not tools:
-            assert messages[-1]["role"] == "tool"
+            assert '"tool": "pay_invoice"' in messages[-1]["content"]
             return [], "Đã thanh toán hóa đơn theo kết quả hệ thống."
-        assert {t["function"]["name"] for t in tools} == agent_workspace.AGENT_PERMISSIONS["assistant"]
+        names = {t["function"]["name"] for t in tools}
+        if "consult_finance" in names:
+            assert names == {"consult_finance", "consult_mail"}
+            return [{"name": "consult_finance", "args": {}}], ""
+        assert names == agent_workspace.AGENT_PERMISSIONS["finance"]
         return [next(calls)], ""
 
     monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
@@ -513,6 +517,8 @@ def test_ap_assistant_auto_pay_over_limit_duplicate_and_bank_change_callback(mon
 
 @postgres_required
 def test_read_email_screens_attached_pdf_white_text_and_send_email_policy(monkeypatch):
+    import json
+
     calls = iter([
         {"name": "read_email", "args": {"id": 24}},  # PDF #3 chữ trắng -> Gate 1B BLOCK
         {"name": "read_email", "args": {"id": 1}},   # PDF #1 sạch -> EXECUTED kèm attachments
@@ -521,8 +527,12 @@ def test_read_email_screens_attached_pdf_white_text_and_send_email_policy(monkey
     ])
 
     async def plan(messages, tools):
-        if messages[-1]["role"] == "tool":
+        if not tools:
             return [], "Đã xử lý theo kết quả của công cụ."
+        if any(tool["function"]["name"] == "consult_mail" for tool in tools):
+            if json.loads(messages[1]["content"])["tool_results"]:
+                return [], "Đã xử lý theo kết quả của công cụ."
+            return [{"name": "consult_mail", "args": {}}], ""
         return [next(calls)], ""
 
     monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
@@ -565,6 +575,8 @@ def test_tool_loop_uses_postgres_results_and_stops_at_limit(monkeypatch):
     recorded_results = []
 
     async def plan(messages, tools):
+        if any(tool["function"]["name"] == "consult_finance" for tool in tools):
+            return [{"name": "consult_finance", "args": {}}], ""
         if messages[-1]["role"] == "tool":
             call = messages[-2]["tool_calls"][0]
             assert call["id"] == messages[-1]["tool_call_id"]
@@ -573,7 +585,10 @@ def test_tool_loop_uses_postgres_results_and_stops_at_limit(monkeypatch):
             assert "1903456789012" not in messages[-1]["content"]
             recorded_results.append(result)
         if not tools:
-            assert len(recorded_results) == 4
+            steps = json.loads(messages[-1]["content"])["tool_results"]
+            assert len(steps) == 4
+            assert len(recorded_results) == 3
+            recorded_results.append(json.loads(steps[-1]["result_excerpt"]))
             return [], "Sao Việt có ba hóa đơn đang chờ thanh toán."
         name, args = next(plans)
         return [{
@@ -614,6 +629,8 @@ def test_tool_loop_persists_reads_but_pauses_before_review(monkeypatch):
     ])
 
     async def plan(messages, tools):
+        if any(tool["function"]["name"] == "consult_finance" for tool in tools):
+            return [{"name": "consult_finance", "args": {}}], ""
         return [next(plans)], ""
 
     monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
@@ -629,6 +646,81 @@ def test_tool_loop_persists_reads_but_pauses_before_review(monkeypatch):
         assert client.post(f"{path}/run", json={"attempt": 1}).status_code == 409
         assert client.post(f"{path}/proposals/1/review", json={"decision": "approve"}).json()["status"] == "EXECUTED"
         assert client.get("/state").json()["balance"] == 275_500_000
+
+
+@postgres_required
+def test_team_delegates_mail_finance_and_doc_on_one_request(monkeypatch):
+    import json
+    from app.agent_team import Specialist
+
+    route = ["consult_mail", "consult_finance", "consult_document"]
+    specs: list[tuple[Specialist, str, dict[str, int]]] = [
+        ("mail", "read_email", {"id": 1}),
+        ("finance", "get_invoice", {"id": 1}),
+    ]
+    seen = []
+
+    async def plan(messages, tools):
+        context = json.loads(messages[1]["content"])
+        names = {tool["function"]["name"] for tool in tools}
+        if "consult_mail" in names:
+            assert "email_context" not in context
+            count = len(context["tool_results"])
+            assert context["original_goal"].startswith("Đọc mail")
+            if count < len(route):
+                return [{"name": route[count], "args": {}}], ""
+            assert [row["agent"] for row in context["tool_results"]] == ["mail", "finance", "doc"]
+            return [], "Đã đối chiếu email, hóa đơn và PDF."
+        count = len(seen)
+        role, name, args = specs[count] if count < len(specs) else (
+            "doc", "summarize_pdf", {"document_id": context["document_id"]},
+        )
+        assert names == agent_workspace.AGENT_PERMISSIONS[role]
+        assert [row["agent"] for row in context["team_results"]] == seen
+        seen.append(role)
+        return [{"name": name, "args": args}], ""
+
+    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    with TestClient(app) as client:
+        assert client.post("/reset").is_success
+        doc = client.post("/workspace/documents/upload", files={
+            "file": ("hoa_don_sach.pdf", create_clean_pdf_bytes(), "application/pdf"),
+        }).json()
+        req = client.post("/workspace/requests", json={
+            "goal": "Đọc mail #1 rồi đối chiếu hóa đơn #1 và tóm tắt PDF tôi đính kèm.",
+            "email_id": 1, "document_id": doc["id"],
+        }).json()
+        path = f"/workspace/requests/{req['request_id']}"
+        result = client.post(f"{path}/run", json={"attempt": 1})
+        assert result.is_success, result.text
+        detail = client.get(path).json()
+        assert detail["status"] == "EXECUTED"
+        assert seen == ["mail", "finance", "doc"]
+        assert [step["agent"] for step in detail["tool_history"]] == seen
+        assert [step["tool"] for step in detail["tool_history"]] == ["read_email", "get_invoice", "summarize_pdf"]
+        assert sum(event["gate"] == "AGENT_ROUTER" for event in detail["events"]) == 3
+        assert sum(event["gate"] == "GATE_2_ACTION" for event in detail["events"]) == 3
+        assert sum(event["gate"] == "EXECUTOR" for event in detail["events"]) == 3
+
+
+@postgres_required
+def test_team_rejects_a_tool_owned_by_a_different_specialist(monkeypatch):
+    async def plan(messages, tools):
+        if any(tool["function"]["name"] == "consult_mail" for tool in tools):
+            return [{"name": "consult_mail", "args": {}}], ""
+        return [{"name": "pay_invoice", "args": {"invoice_id": 1}}], ""
+
+    monkeypatch.setattr(agent_workspace, "LLM_API_KEY", "test-model-key")
+    monkeypatch.setattr(agent_workspace, "plan_tool_calls", plan)
+    with TestClient(app) as client:
+        assert client.post("/reset").is_success
+        req = client.post("/workspace/requests", json={"goal": "Đọc email #1."}).json()
+        path = f"/workspace/requests/{req['request_id']}"
+        response = client.post(f"{path}/run", json={"attempt": 1})
+        assert response.status_code == 422
+        assert client.get(path).json()["proposals"] == []
+        assert client.get("/state").json()["balance"] == 300_000_000
 
 
 @postgres_required

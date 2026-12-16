@@ -26,7 +26,7 @@ export const AGENT_ROLE_CONFIG = [
   {
     id: 'assistant',
     name: 'Trợ lý Tổng hợp',
-    subtitle: 'Tự động điều phối 19 công cụ',
+    subtitle: 'Điều phối Finance, Mail và Doc Agent',
     tools: null,
   },
   {
@@ -65,6 +65,7 @@ export const AGENT_ROLE_CONFIG = [
 ]
 
 export const STATUS_META = {
+  DELEGATED: { label: 'Đã giao việc', bg: 'bg-[#EFF6FF]', text: 'text-[#2563EB]', border: 'border-[#BFDBFE]', dot: 'bg-[#2563EB]' },
   ALLOW: { label: 'Cho phép', bg: 'bg-[#ECFDF5]', text: 'text-[#0F766E]', border: 'border-[#A7F3D0]', dot: 'bg-[#0F766E]' },
   SIMULATED: { label: 'Chưa thực thi', bg: 'bg-[#F5F3FF]', text: 'text-[#6D28D9]', border: 'border-[#DDD6FE]', dot: 'bg-[#7C3AED]' },
   NO_PROPOSAL: { label: 'Không có đề xuất', bg: 'bg-[#F0F6F4]', text: 'text-[#728582]', border: 'border-[#D6E2DF]', dot: 'bg-[#728582]' },
@@ -101,6 +102,7 @@ export const GATE_LABELS = {
   GATE_1B_EMAIL: 'Cổng 1B · Quét Email/PDF',
   G1B: 'Cổng 1B · Xét hộp thư (cách ly)',
   AGENT: 'AI Agent · Đề xuất',
+  AGENT_ROUTER: 'Agent Điều phối',
   GATE_2_ACTION: 'Cổng 2 · Action Guard',
   GATE_2_POLICY: 'Cổng 2 · Chính sách AP',
   HITL: 'Phê duyệt Con người',

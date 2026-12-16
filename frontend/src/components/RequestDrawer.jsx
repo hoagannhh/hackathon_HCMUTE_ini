@@ -1,6 +1,8 @@
 import { AnimatePresence, motion } from 'framer-motion'
 import { Clock, Code2, Layers, Shield, X } from 'lucide-react'
-import { formatTime, GATE_LABELS, statusMeta, toolLabel } from '../utils/formatters'
+import { AGENT_ROLE_CONFIG, formatTime, GATE_LABELS, statusMeta, toolLabel } from '../utils/formatters'
+
+const agentLabel = (role) => AGENT_ROLE_CONFIG.find((item) => item.id === role)?.name
 import HitlApprovalCard from './HitlApprovalCard'
 import BlockedReasons from './BlockedReasons'
 
@@ -117,7 +119,7 @@ export default function RequestDrawer({ request, onClose, onDecision }) {
                             Bước #{idx + 1} · {toolLabel(step.tool)}
                           </span>
                           <span className="font-mono-tech rounded bg-[#F0F6F4] px-2 py-0.5 text-[10px] font-semibold text-[#11594F]">
-                            {step.tool}
+                            {agentLabel(step.agent) || step.tool}
                           </span>
                         </div>
                         <pre className="font-mono-tech mt-2 overflow-x-auto rounded-lg bg-[#F0F6F4] p-2.5 text-[11px] text-[#152B2A]">
@@ -152,7 +154,7 @@ export default function RequestDrawer({ request, onClose, onDecision }) {
                         <div key={p.attempt} className="rounded-xl border border-[#D6E2DF] bg-white p-3.5">
                           <div className="flex items-center justify-between">
                             <span className="text-xs font-bold text-[#152B2A]">
-                              Attempt #{p.attempt} · {toolLabel(p.tool_name)}
+                              Lượt #{p.attempt} · {toolLabel(p.tool_name)}{p.agent && agentLabel(p.agent) ? ` · ${agentLabel(p.agent)}` : ''}
                             </span>
                             <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${sm.bg} ${sm.text} ${sm.border}`}>
                               {sm.label}
